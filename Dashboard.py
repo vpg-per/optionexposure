@@ -381,46 +381,12 @@ def show_key_strikes(symbol: str) -> None:
                                            y=0).encode(x="s:Q", text=alt.value(f"${spot:,.2f}"))
         zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color="#888", strokeWidth=1).encode(y="z:Q")
         st.altair_chart((zero + bars + rule + tag).properties(height=140), use_container_width=True)
-        with st.expander("Strike table", expanded=False):
-            fmt = {"Volume": "{:,.0f}", "Open int.": "{:,.0f}", "GEX ($mm)": "{:,.1f}"}
-            col_calls, col_puts = st.columns(2)
-            for col, label in ((col_calls, "Call"), (col_puts, "Put")):
-                with col:
-                    st.markdown(f"**{label}s**")
-                    if not tables[label].empty:
-                        st.dataframe(tables[label].style.format(fmt), use_container_width=True, hide_index=True)
-
-    as_of_et = pd.Timestamp(lv["as_of"], tz="UTC").tz_convert(EASTERN)
-    st.caption(f"{lv['exp_label']} expiration ({', '.join(lv['expirations'])}) · spot ${lv['spot']:,.2f} · "
-               f"chain as of {as_of_et:%H:%M} ET. Bars = {metric}; orange line = spot.")
-
+        
 
 if OPTIONS_SYMBOL in symbols:
     show_pcr_panel(OPTIONS_SYMBOL)
     if not debug_on:   # the option chain is always live, so it is hidden when viewing a past as-of time
         show_key_strikes(OPTIONS_SYMBOL)
-
-# --------------------------------------------------------------------------
-# Next 3 candles (5 min) - heuristic scenario (logic: biasCalculator.project_next_candles)
-# --------------------------------------------------------------------------
-st.subheader("Next 3 candles (5 min projection)")
-pred_rows = []
-for sym in [s for s in symbols if s in frames5m and not frames5m[s].empty]:
-    proj, _ctx = project_next_candles(frames5m[sym], n=3)
-    if proj.empty:
-        continue
-    last_bar = frames5m[sym].index[-1]
-    for j, row in enumerate(proj.itertuples(index=False), start=1):
-        pred_rows.append({"Symbol": sym,
-                          "Bar start (ET)": (last_bar + pd.Timedelta(minutes=5 * j)).strftime("%m-%d %H:%M"),
-                          "Open": row.open, "High": row.high, "Low": row.low, "Close": row.close,
-                          "P(close > now)": f"{row.p_up:.0%}", "Lean": row.lean,
-                          "Cone low": row.cone_low, "Cone high": row.cone_high})
-if pred_rows:
-    st.dataframe(pd.DataFrame(pred_rows), use_container_width=True, hide_index=True)
-    st.caption("Heuristic scenario from recent drift, ATR and the pull toward session VWAP. Not a forecast.")
-else:
-    st.info("Not enough 5-min bars for a projection.")
 
 with st.expander("Detail (latest closed bar per timeframe)"):
     view = detail.assign(bar_time=detail["bar_time"].dt.strftime("%m-%d %H:%M"))

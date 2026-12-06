@@ -5,8 +5,12 @@ Market-structure scanner (BOS / CHOCH) for LOOKUP_SYMBOL_NAMES on 4h, 1h and 15m
 
   * 4h  = bias    -> direction of the latest 4h structure event
   * 1h  = trigger -> direction of the latest 1h structure event
-  * 15m = entry   -> direction of the latest 15m structure event
-A symbol is listed only when all three timeframes point the same way.
+  * 15m = entry   -> latest 15m structure event, classified against the 4h/1h direction:
+      Continuation = 15m event in the bias direction
+      Pullback     = 15m has broken against the bias (possible early reversal / pullback)
+      Resumed      = a 15m CHOCH back in the bias direction after a pullback
+A symbol is listed when 4h and 1h point the same way; the 15m state shows whether the lower
+timeframe is confirming or turning, and can be filtered.
 Performance: 15m structure is calculated only for symbols whose 4h and 1h structure already agree.
 
 Structure rules (closed candles only):
@@ -32,10 +36,11 @@ from service.alaDataManager import EASTERN, fetch_stock_data, resample_bars
 from service.biasCalculator import drop_unfinished_buckets, resample_anchored
 
 st.set_page_config(page_title="Structure Scanner", layout="wide")
-st.title("Structure Scanner (BOS / CHOCH)")
+st.title("Structure Scanner")
 
-LOOKUP_SYMBOL_NAMES = ["SPY", "QQQ", "IWM", "DIA", "GLD", "USO",
+DEFAULT_SYMBOLS = ["SPY", "QQQ", "IWM", "DIA", "GLD", "USO",
                        "XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLU", "XLY", "XLV"]
+MAX_SYMBOLS = 30                      # each symbol is a separate data fetch
 
 BIAS_TF = "4 hr"
 TRIGGER_TF = "1 hr"
@@ -48,6 +53,7 @@ FOUR_HOUR_ANCHOR = 1                  # 4h bars start at 01, 05, 09, 13, 17, 21 
 CACHE_TTL = 120                       # seconds
 
 COLORS = {"Bullish": "#1a9850", "Bearish": "#d73027"}
+STATE_COLORS = {"Continuation": "#6b6b6b", "Pullback": "#e08214", "Resumed": "#2c7fb8"}
 ARROW = {"Bullish": "\u25b2", "Bearish": "\u25bc"}
 
 
@@ -106,7 +112,18 @@ if "bos_refresh_key" not in st.session_state:
     st.session_state.bos_refresh_key = 0
 
 ctl_info, ctl_refresh = st.columns([5, 1], vertical_alignment="bottom")
-ctl_info.caption("Symbols: " + ", ".join(LOOKUP_SYMBOL_NAMES))
+symbols_text = ctl_info.text_input("Symbols (comma or space separated)", value=", ".join(DEFAULT_SYMBOLS),
+                                   key="bos_symbols")
+# Parse: upper-case, de-duplicate (keep order), keep only plausible ticker characters.
+LOOKUP_SYMBOL_NAMES = list(dict.fromkeys(
+    t for t in (x.strip().upper() for x in symbols_text.replace(",", " ").split())
+    if t and all(ch.isalnum() or ch in ".-" for ch in t)))
+if not LOOKUP_SYMBOL_NAMES:
+    st.warning("Enter at least one symbol.")
+    st.stop()
+if len(LOOKUP_SYMBOL_NAMES) > MAX_SYMBOLS:
+    st.warning(f"Only the first {MAX_SYMBOLS} symbols are scanned.")
+    LOOKUP_SYMBOL_NAMES = LOOKUP_SYMBOL_NAMES[:MAX_SYMBOLS]
 if ctl_refresh.button("Refresh", type="primary", use_container_width=True):
     st.session_state.bos_refresh_key += 1
 
@@ -165,11 +182,14 @@ def structure_row(symbol: str, base: pd.DataFrame, label: str, rule: str) -> tup
     row = {"symbol": symbol, "timeframe": label, "close": round(float(frame["close"].iloc[-1]), 2),
            "trend": {1: "Bullish", -1: "Bearish", 0: "None"}[state["trend"]],
            "event": None, "event_time": None, "bars_ago": None, "level": None,
+           "prev_direction": None,
            "last_high": state["last_high"], "last_low": state["last_low"]}
     if not events.empty:
         ev = events.iloc[-1]
         row.update(event=ev["event"], event_time=ev["time"], level=ev["level"],
                    bars_ago=len(frame) - 1 - int(ev["pos"]))
+        if len(events) > 1:
+            row["prev_direction"] = events.iloc[-2]["direction"]
     # Stop reference = latest unbroken swing on the opposite side of the trend.
     row["stop_ref"] = state["last_low"] if state["trend"] == 1 else (
         state["last_high"] if state["trend"] == -1 else None)
@@ -247,22 +267,48 @@ bias = detail[detail["timeframe"] == BIAS_TF].set_index("symbol")
 trig = detail[detail["timeframe"] == TRIGGER_TF].set_index("symbol")
 entry = detail[detail["timeframe"] == ENTRY_TF].set_index("symbol")
 
-aligned = []
+
+def _entry_state(sym: str) -> str:
+    """15m state relative to the shared 4h/1h direction."""
+    bias_dir, d15 = bias.at[sym, "trend"], entry.at[sym, "trend"]
+    if d15 not in ARROW:
+        return "-"                      # no 15m break in the fetched history
+    if d15 != bias_dir:
+        return "Pullback"               # 15m broke against the higher timeframes
+    return "Resumed" if entry.at[sym, "event"] == "CHOCH" else "Continuation"
+
+
+# 4h and 1h must agree (15m is only calculated for those); the 15m state is informational.
+candidates = []
 for s in LOOKUP_SYMBOL_NAMES:
     if s in bias.index and s in trig.index and s in entry.index:
-        trends = {bias.at[s, "trend"], trig.at[s, "trend"], entry.at[s, "trend"]}
-        if len(trends) == 1 and next(iter(trends)) in ARROW:
-            aligned.append(s)
+        if bias.at[s, "trend"] in ARROW and bias.at[s, "trend"] == trig.at[s, "trend"]:
+            candidates.append(s)
+states = {s: _entry_state(s) for s in candidates}
 
-st.subheader("Structure aligned: 4h, 1h and 15m")
-if not aligned:
-    st.info("No symbol has the same structure direction on 4h, 1h and 15m.")
+st.subheader("Structure")
+state_filter = st.multiselect("15m state", ["Pullback", "Resumed", "Continuation"],
+                              default=["Pullback", "Resumed"], key="bos_state_filter",
+                              help="Pullback = 15m broke against 4h/1h. Resumed = 15m CHOCH back in the 4h/1h "
+                                 "direction. Continuation = 15m moving with 4h/1h.")
+aligned = [s for s in candidates if states[s] in state_filter]
+
+if not candidates:
+    st.info("No symbol has the same structure direction on 4h and 1h.")
+elif not aligned:
+    st.info("No 4h/1h-aligned symbol is in the selected 15m state(s)." if state_filter
+            else "Select at least one 15m state.")
 else:
+    def _bars(sym, frame):
+        v = frame.at[sym, "bars_ago"]
+        return int(v) if pd.notna(v) else None
+
     table = pd.DataFrame({
         "4h": [_event_text(bias.at[s, "event"], bias.at[s, "trend"], bias.at[s, "event_time"]) for s in aligned],
         "1h": [_event_text(trig.at[s, "event"], trig.at[s, "trend"], trig.at[s, "event_time"]) for s in aligned],
         "15m": [_event_text(entry.at[s, "event"], entry.at[s, "trend"], entry.at[s, "event_time"]) for s in aligned],
-        "1h Bars Ago": [int(trig.at[s, "bars_ago"]) for s in aligned],
+        "15m State": [states[s] for s in aligned],
+        "15m Bars Ago": [_bars(s, entry) for s in aligned],
         "Level Broken (1h)": [trig.at[s, "level"] for s in aligned],
         "Close": [trig.at[s, "close"] for s in aligned],
         "Stop Ref (1h)": [trig.at[s, "stop_ref"] for s in aligned],
@@ -272,36 +318,49 @@ else:
     css["4h"] = [_color(bias.at[s, "trend"]) for s in aligned]
     css["1h"] = [_color(trig.at[s, "trend"]) for s in aligned]
     css["15m"] = [_color(entry.at[s, "trend"]) for s in aligned]
+    css["15m State"] = [
+        (f"background-color: {STATE_COLORS[states[s]]}; color: white; font-weight: 600; text-align: center"
+         if states[s] in STATE_COLORS else "") for s in aligned]
     styled = table.style.apply(lambda _: css, axis=None).format(
         {"Level Broken (1h)": "{:.2f}", "Close": "{:.2f}", "Stop Ref (1h)": "{:.2f}"}, na_rep="-")
     st.dataframe(styled, use_container_width=True)
     st.download_button("Download symbols", data="\n".join(f"{s},{bias.at[s, 'trend']}" for s in aligned),
                        file_name="structure_symbols.txt", mime="text/plain",
-                       key="bos_download")   # one per line, e.g. "SPY,Bullish"
+                       key="bos_download")   # one per line, e.g. "SPY,Bullish"; follows the 15m state filter
 
 as_of_txt = f"as of {asof_et:%Y-%m-%d %H:%M} ET (debug)" if asof_et is not None else "latest closed candles"
 st.caption(f"Scanned {detail['symbol'].nunique()} of {len(LOOKUP_SYMBOL_NAMES)} symbols, {as_of_txt}; "
-           f"{len(aligned)} aligned. Each timeframe cell = latest BOS/CHOCH (green \u25b2 bullish, red \u25bc bearish) and the start time (ET) of the "
-           "candle that closed beyond the level; Stop Ref = latest unbroken "
-           "swing on the opposite side. 15m is calculated only for symbols already matching on 4h and 1h. "
-           "Symbols with no structure break or with timeframes disagreeing "
-           "are not listed (see the detail table below).")
+           f"{len(candidates)} aligned on 4h + 1h, {len(aligned)} shown. Each timeframe cell = latest BOS/CHOCH "
+           "(green \u25b2 bullish, red \u25bc bearish) and the start time (ET) of the candle that closed beyond the "
+           "level. 15m State: Pullback = 15m broke against 4h/1h, Resumed = 15m CHOCH back in the 4h/1h direction, "
+           "Continuation = 15m moving with 4h/1h. Stop Ref = latest unbroken swing on the opposite side. "
+           "15m is calculated only for symbols already matching on 4h and 1h; others are not listed "
+           "(see the detail table below).")
 
 # --------------------------------------------------------------------------
 # Detail / debug
 # --------------------------------------------------------------------------
 with st.expander("Detail (all scanned symbols, latest structure per timeframe)"):
-    view = detail.copy()
-    view["event_time"] = view["event_time"].map(_fmt_time)
-    view["event"] = [(_event_text(e, d) if e else "-") for e, d in zip(view["event"], view["trend"])]
-    view = view[["symbol", "timeframe", "trend", "event", "event_time", "bars_ago", "level",
-                 "close", "last_high", "last_low", "stop_ref"]]
-    view.columns = ["Symbol", "Timeframe", "Trend", "Last Event", "Bar start (ET)", "Bars Ago",
-                    "Level Broken", "Close", "Swing High", "Swing Low", "Stop Ref"]
+    # Rows per symbol: 15m first, then 1h, then 4h. Last Event = event + direction + candle time,
+    # coloured green (bullish) / red (bearish).
+    tf_order = {ENTRY_TF: 0, TRIGGER_TF: 1, BIAS_TF: 2}
     sym_order = {s: i for i, s in enumerate(LOOKUP_SYMBOL_NAMES)}
-    tf_order = {BIAS_TF: 0, TRIGGER_TF: 1, ENTRY_TF: 2}
-    view = view.sort_values(["Symbol", "Timeframe"],
-                            key=lambda s: s.map(sym_order if s.name == "Symbol" else tf_order))
-    st.dataframe(view.style.map(_color, subset=["Trend"]).format(
-        {c: "{:.2f}" for c in ("Level Broken", "Close", "Swing High", "Swing Low", "Stop Ref")}, na_rep="-"),
-        use_container_width=True, hide_index=True)
+    d = detail.assign(_s=detail["symbol"].map(sym_order), _t=detail["timeframe"].map(tf_order)) \
+              .sort_values(["_s", "_t"]).reset_index(drop=True)
+
+    view = pd.DataFrame({
+        "Symbol": d["symbol"],
+        "Timeframe": d["timeframe"],
+        "Last Event": [_event_text(e, t, ts) for e, t, ts in zip(d["event"], d["trend"], d["event_time"])],
+        "Bars Ago": d["bars_ago"],
+        "Level Broken": d["level"],
+        "Close": d["close"],
+        "Swing High": d["last_high"],
+        "Swing Low": d["last_low"],
+        "Stop Ref": d["stop_ref"],
+    })
+    css = pd.DataFrame("", index=view.index, columns=view.columns)
+    css["Last Event"] = d["trend"].map(_color)
+    st.dataframe(view.style.apply(lambda _: css, axis=None).format(
+        {"Bars Ago": "{:.0f}", **{c: "{:.2f}" for c in ("Level Broken", "Close", "Swing High", "Swing Low", "Stop Ref")}},
+        na_rep="-"), use_container_width=True, hide_index=True)

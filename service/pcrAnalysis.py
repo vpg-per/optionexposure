@@ -13,7 +13,7 @@ import datetime as dt
 import numpy as np
 import pandas as pd
 
-from db import load_snapshots
+from service.db import load_snapshots
 from service.gex_calculator import VOLUME_SCOPES
 
 GREEN, RED = "#2ECC71", "#E74C3C"

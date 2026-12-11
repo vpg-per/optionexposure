@@ -3,8 +3,8 @@ import pandas as pd
 import numpy as np
 import gc
 from datetime import datetime,timedelta
-import config
-from alaDataManager import fetch_stock_data, resample_bars
+from service import config
+from service.alaDataManager import fetch_stock_data, resample_bars
 
 class ServiceManager:
     def __init__(self):

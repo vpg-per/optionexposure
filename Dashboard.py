@@ -1,14 +1,14 @@
 """
 Dashboard.py
 
-MACD / RSI bias for a list of symbols across 5m, 15m, 30m, 1h and 4h.
+MACD trend and market structure (SMC: BOS / CHoCH) for a list of symbols on 15m, 1h and 4h.
 Bars come from service.alaDataManager (5-min bars, closed bars only); the
-larger timeframes are resampled from them (4h bars start at 01/05/09/13/17/21 ET).
-Calculation rules live in service/biasCalculator.py (ported from dataAnalyzer.py).
+timeframes are resampled from them (4h bars start at 01/05/09/13/17/21 ET).
+Calculation rules live in service/biasCalculator.py and service/structureAnalyzer.py.
+Structure is shown for every symbol and timeframe, whether or not 4h and 1h agree.
 
-Page order: MACD/RSI trend tables -> price levels (PDH/PDL, pre-market, opening range, ...)
--> 0DTE put-call ratio panel -> key option strikes
--> next-3-candles projection -> detail / debug tables.
+Page order: MACD and SMC structure tables -> price levels (PDH/PDL, pre-market, opening range, ...)
+-> 0DTE put-call ratio panel -> key option strikes.
 
 Debug mode: tick "Debug: as-of time" to see the bias exactly as it would have
 looked at a past Eastern date/time (only bars closed by then are used).
@@ -28,26 +28,21 @@ from service.pcrAnalysis import ZERO_DTE_SCOPE, load_pcr_snapshots, pcr_change_i
 from service.pcrView import render_change_metrics
 from service.biasCalculator import (
     MIN_BARS,
-    add_atr,
-    add_vwap,
     compute_bias,
     drop_unfinished_buckets,
     latest_snapshot,
-    project_next_candles,
     resample_anchored,
 )
+from service.structureAnalyzer import LOOKBACK_DAYS, structure_row   # LOOKBACK_DAYS: same history as the scanner
 
 st.set_page_config(page_title="Dashboard", layout="wide")
 st.title("Dashboard")
 
-TIMEFRAMES = [("5 min", "5min"), ("15 min", "15min"), ("30 min", "30min"),
-              ("1 hr", "1h"), ("4 hr", "4h")]
+TIMEFRAMES = [("15 min", "15min"), ("1 hr", "1h"), ("4 hr", "4h")]
 TF_LABELS = [label for label, _ in TIMEFRAMES]
-LOOKBACK_DAYS = 20   # enough history for the 4h series to warm up MACD/RSI
 FOUR_HOUR_ANCHOR = 1  # 4h bars start at 01, 05, 09, 13, 17, 21 ET (local wall clock)
 CACHE_TTL = 120      # seconds
 MAX_SYMBOLS = 10
-BARS_KEPT = 300      # 5-min bars (with indicator columns) kept for the debug table
 OPTIONS_SYMBOL = "SPY"   # the put-call-ratio and key-strike panels are shown for this symbol only
 
 COLORS = {"Bullish": "#1a9850",
@@ -97,12 +92,12 @@ if not symbols:
 # --------------------------------------------------------------------------
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
-                     lookback_days: int) -> tuple[list[dict], list[str], pd.DataFrame, dict | None]:
+                     lookback_days: int) -> tuple[list[dict], list[str], dict | None]:
     """One 5-min fetch per symbol; every other timeframe is resampled from it.
     refresh_key only exists so the Refresh button yields a new cache entry.
     asof_iso (debug): ISO timestamp with offset; only 5-min bars that had closed
     by then are kept, so the result is the bias as it stood at that moment.
-    Returns (rows, skipped-timeframe messages, last BARS_KEPT 5-min bars with indicators,
+    Returns (rows, skipped-timeframe messages,
     price levels {"sr": SupportResistance, "last_close": float} or None)."""
     base = fetch_stock_data(symbol, "5min", lookback_days=lookback_days)
     if asof_iso:
@@ -112,8 +107,6 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
     base_last_end = base.index[-1] + pd.Timedelta("5min")
 
     rows, notes = [], []
-    frame5m = pd.DataFrame()
-
     # Price levels (service/levels.py) from the FULL fetched history (not the 300-bar tail),
     # as of the end of the last closed bar, so debug as-of mode shows the levels of that moment.
     levels_info = None
@@ -126,9 +119,7 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
     except Exception as e:  # noqa: BLE001
         notes.append(f"{symbol} levels unavailable: {e}")
     for label, rule in TIMEFRAMES:
-        if rule == "5min":
-            frame = base
-        elif rule == "4h":
+        if rule == "4h":
             frame = resample_anchored(base, hours=4, anchor_hour=FOUR_HOUR_ANCHOR)
         else:
             frame = resample_bars(base, rule)
@@ -136,15 +127,15 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
         if len(frame) < MIN_BARS:
             notes.append(f"{symbol} {label}: only {len(frame)} closed bars (need {MIN_BARS}).")
             continue
-        bias_frame = compute_bias(frame)
-        if rule == "5min":
-            # VWAP/ATR on the full frame so the VWAP cumulation starts at the session open.
-            bias_frame = add_vwap(add_atr(bias_frame))
-            frame5m = bias_frame.tail(BARS_KEPT)
-        snap = latest_snapshot(bias_frame)
-        rows.append({"symbol": symbol, "timeframe": label,
-                     "data_through": base_last_end, **snap})
-    return rows, notes, frame5m, levels_info
+        snap = latest_snapshot(compute_bias(frame))
+        smc, skipped = structure_row(symbol, base, label, rule)   # BOS / CHoCH
+        if skipped:
+            notes.append(skipped)
+        smc = smc or {}
+        rows.append({"symbol": symbol, "timeframe": label, "data_through": base_last_end, **snap,
+                     "smc_trend": smc.get("trend"), "smc_event": smc.get("event"),
+                     "smc_time": smc.get("event_time")})
+    return rows, notes, levels_info
 
 
 # History must reach back LOOKBACK_DAYS before the as-of time, not just before today.
@@ -152,13 +143,12 @@ extra_days = (now_et.date() - asof_et.date()).days + 1 if asof_et is not None el
 lookback_days = LOOKBACK_DAYS + extra_days
 asof_iso = asof_et.isoformat() if asof_et is not None else None
 
-all_rows, notes, errors, frames5m, levels_by_symbol = [], [], [], {}, {}
+all_rows, notes, errors, levels_by_symbol = [], [], [], {}
 with st.spinner("Fetching bars and calculating bias..."):
     for sym in symbols:
         try:
-            rows, skipped, f5m, lvl_info = load_symbol_bias(sym, st.session_state.bias_refresh_key,
-                                                            asof_iso, lookback_days)
-            frames5m[sym] = f5m
+            rows, skipped, lvl_info = load_symbol_bias(sym, st.session_state.bias_refresh_key,
+                                                    asof_iso, lookback_days)
             levels_by_symbol[sym] = lvl_info
             all_rows.extend(rows)
             notes.extend(skipped)
@@ -195,13 +185,22 @@ def _elementwise(frame: pd.DataFrame, fn) -> pd.DataFrame:
     return frame.map(fn) if hasattr(frame, "map") else frame.applymap(fn)
 
 
+def _smc_label(event, trend, ts) -> str:
+    """e.g. 'BOS \u25b2 13:00' (event, direction, start time of the breaking candle)."""
+    if pd.isna(event) or pd.isna(ts):
+        return "-"
+    arrow = "\u25b2" if trend == "Bullish" else "\u25bc"
+    return f"{event} {arrow} {_fmt_time(ts)}"
+
+
 detail["bar_label"] = detail["bar_time"].map(_fmt_time)
+detail["smc_label"] = [_smc_label(e, t, ts) for e, t, ts in
+                       zip(detail["smc_event"], detail["smc_trend"], detail["smc_time"])]
 
 
-def show_pivot(title: str, column: str) -> None:
-    """Cell text = start time of the last closed bar for that timeframe;
-    cell colour = the trend/bias value in `column` (green Up/Bullish,
-    red Down/Bearish, grey Neutral)."""
+def show_pivot(title: str, column: str, text_column: str = "bar_label") -> None:
+    """Cell text = `text_column`; cell colour = the trend value in `column`
+    (green Bullish, red Bearish, grey Neutral)."""
     idx = [s for s in symbols if s in set(detail["symbol"])]
     cols = [t for t in TF_LABELS if t in set(detail["timeframe"])]
 
@@ -211,18 +210,33 @@ def show_pivot(title: str, column: str) -> None:
         p.columns.name = None
         return p
 
-    labels = pivot("bar_label").fillna("-")
+    labels = pivot(text_column).fillna("-")
     css = _elementwise(pivot(column), _color)
     st.subheader(title)
-    st.dataframe(labels.style.apply(lambda _: css, axis=None), use_container_width=True)
+    # Compact HTML table (small font and padding); scrolls sideways if the column is too narrow.
+    head = "<th></th>" + "".join(f"<th>{html.escape(c)}</th>" for c in cols)
+    body = "".join(
+        f"<tr><th>{html.escape(sym)}</th>"
+        + "".join(f"<td style='{css.at[sym, c]}'>{html.escape(str(labels.at[sym, c]))}</td>" for c in cols)
+        + "</tr>"
+        for sym in idx)
+    st.markdown(
+        "<style>.tf-wrap{overflow-x:auto}"
+        ".tf{border-collapse:collapse;font-size:0.78rem;width:100%}"
+        ".tf th,.tf td{white-space:nowrap;padding:2px 6px;text-align:center;"
+        "border:1px solid rgba(128,128,128,.3)}</style>"
+        f"<div class='tf-wrap'><table class='tf'><thead><tr>{head}</tr></thead>"
+        f"<tbody>{body}</tbody></table></div>",
+        unsafe_allow_html=True)
 
-col_macd, col_rsi = st.columns(2)
+col_macd, col_smc = st.columns([2, 3])   # SMC cells hold longer text, so that side is wider
 with col_macd:
     show_pivot("macd", "macd_trend")
-with col_rsi:
-    show_pivot("rsi", "rsi_trend")
-st.caption("Cell text = start time (ET) of the last closed bar. Colour: green = Bullish, "
-           "red = Bearish, grey = Neutral. Exact values are in the detail table below.")
+with col_smc:
+    show_pivot("SMC structure", "smc_trend", "smc_label")
+st.caption("Colour: green = Bullish, red = Bearish, grey = Neutral. Times are ET. "
+           "macd: start of the last closed bar. SMC: latest BOS / CHoCH, direction, and start of the "
+           "candle that closed beyond the level ('-' = no structure event).")
 
 
 # --------------------------------------------------------------------------
@@ -235,8 +249,8 @@ def _beyond_note(summ: dict, bias: str) -> str:
     lbl, px = summ["edge"]
     up = summ["above_all"]
     if bias == ("Bullish" if up else "Bearish"):
-        return f"{'Above' if up else 'Below'} all levels, 5m {bias.lower()}: continuation; stop ref {lbl} {px:.2f}"
-    return (f"{'Above' if up else 'Below'} all levels, 5m {bias.lower()}: stretched; "
+        return f"{'Above' if up else 'Below'} all levels, 15m {bias.lower()}: continuation; stop ref {lbl} {px:.2f}"
+    return (f"{'Above' if up else 'Below'} all levels, 15m {bias.lower()}: stretched; "
             f"watch retest of {lbl} {px:.2f}")
 
 
@@ -248,7 +262,7 @@ def show_price_levels() -> None:
         if not info:
             continue
         summ = levels_summary(info["sr"], info["last_close"])
-        b = detail.loc[(detail["symbol"] == sym) & (detail["timeframe"] == "5 min"), "overall_bias"]
+        b = detail.loc[(detail["symbol"] == sym) & (detail["timeframe"] == "15 min"), "overall_bias"]
         rows.append({"Symbol": sym, "Price": f"{info['last_close']:,.2f}", "Levels": summ["text"],
                      "Note": _beyond_note(summ, b.iloc[0] if not b.empty else "Neutral")})
     if not rows:
@@ -387,41 +401,3 @@ if OPTIONS_SYMBOL in symbols:
     show_pcr_panel(OPTIONS_SYMBOL)
     if not debug_on:   # the option chain is always live, so it is hidden when viewing a past as-of time
         show_key_strikes(OPTIONS_SYMBOL)
-
-with st.expander("Detail (latest closed bar per timeframe)"):
-    view = detail.assign(bar_time=detail["bar_time"].dt.strftime("%m-%d %H:%M"))
-    view = view[["symbol", "timeframe", "bar_time", "close", "macd", "macd_signal", "macd_hist",
-                 "macd_trend"]]
-    view.columns = ["Symbol", "Timeframe", "Bar start (ET)", "Close", "MACD", "MACD signal",
-                    "MACD hist", "MACD trend"]
-    order = {t: i for i, t in enumerate(TF_LABELS)}
-    view = view.sort_values(["Symbol", "Timeframe"], key=lambda s: s.map(order) if s.name == "Timeframe" else s)
-    st.dataframe(view, use_container_width=True, hide_index=True)
-
-
-# --------------------------------------------------------------------------
-# Debug: 5-minute bar values
-# --------------------------------------------------------------------------
-with st.expander("5-min bars (debug)"):
-    dbg_syms = [sy for sy in symbols if sy in frames5m and not frames5m[sy].empty]
-    if not dbg_syms:
-        st.info("No 5-min bars available.")
-    else:
-        c1, c2, c3 = st.columns([2, 2, 2], vertical_alignment="bottom")
-        dbg_sym = c1.selectbox("Symbol", dbg_syms, key="bias_dbg_symbol")
-        dbg_n = c2.slider("Last N bars", 5, BARS_KEPT, 30, key="bias_dbg_n")
-        to_console = c3.checkbox("Also print to console", value=False, key="bias_dbg_print")
-
-        bars = frames5m[dbg_sym].tail(dbg_n)
-        if to_console:  # goes to the terminal running `streamlit run`
-            print(f"[{dbg_sym} 5m] last {len(bars)} bars (ET):")
-            print(bars.to_string())
-
-        # RSI (and the columns derived from it) are left out of this table; MACD, ATR and VWAP stay.
-        hide = ("interval", "symbol", "rsi", "rsignal", "momentum", "RSITrend", "OverallBias")
-        view5 = bars.drop(columns=[c for c in hide if c in bars.columns]).copy()
-        f32 = view5.select_dtypes("float32").columns
-        view5[f32] = view5[f32].astype("float64")  # avoids 65.599998-style display noise
-        view5.insert(0, "Bar start (ET)", view5.index.strftime("%m-%d %H:%M"))
-        st.dataframe(view5.round(2), use_container_width=True, hide_index=True)
-        st.caption("Closed 5-min bars, newest last. In debug (as-of) mode the table ends at the as-of time.")

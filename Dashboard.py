@@ -1,7 +1,8 @@
 """
 Dashboard.py
 
-MACD trend and market structure (SMC: BOS / CHoCH) for a list of symbols on 15m, 1h and 4h.
+MACD trend and market structure (SMC: BOS / CHoCH) for a list of symbols on 15m, 1h and 4h
+(the MACD table also shows 5m).
 Bars come from service.alaDataManager (5-min bars, closed bars only); the
 timeframes are resampled from them (4h bars start at 01/05/09/13/17/21 ET).
 Calculation rules live in service/biasCalculator.py and service/structureAnalyzer.py.
@@ -38,8 +39,9 @@ from service.structureAnalyzer import LOOKBACK_DAYS, structure_row   # LOOKBACK_
 st.set_page_config(page_title="Dashboard", layout="wide")
 st.title("Dashboard")
 
-TIMEFRAMES = [("15 min", "15min"), ("1 hr", "1h"), ("4 hr", "4h")]
+TIMEFRAMES = [("5 min", "5min"), ("15 min", "15min"), ("1 hr", "1h"), ("4 hr", "4h")]
 TF_LABELS = [label for label, _ in TIMEFRAMES]
+SMC_LABELS = [t for t in TF_LABELS if t != "5 min"]   # 5 min is for the MACD table only
 FOUR_HOUR_ANCHOR = 1  # 4h bars start at 01, 05, 09, 13, 17, 21 ET (local wall clock)
 CACHE_TTL = 120      # seconds
 MAX_SYMBOLS = 10
@@ -128,10 +130,12 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
             notes.append(f"{symbol} {label}: only {len(frame)} closed bars (need {MIN_BARS}).")
             continue
         snap = latest_snapshot(compute_bias(frame))
-        smc, skipped = structure_row(symbol, base, label, rule)   # BOS / CHoCH
-        if skipped:
-            notes.append(skipped)
-        smc = smc or {}
+        smc = {}
+        if label in SMC_LABELS:
+            smc, skipped = structure_row(symbol, base, label, rule)   # BOS / CHoCH
+            if skipped:
+                notes.append(skipped)
+            smc = smc or {}
         rows.append({"symbol": symbol, "timeframe": label, "data_through": base_last_end, **snap,
                      "smc_trend": smc.get("trend"), "smc_event": smc.get("event"),
                      "smc_time": smc.get("event_time")})
@@ -198,11 +202,12 @@ detail["smc_label"] = [_smc_label(e, t, ts) for e, t, ts in
                        zip(detail["smc_event"], detail["smc_trend"], detail["smc_time"])]
 
 
-def show_pivot(title: str, column: str, text_column: str = "bar_label") -> None:
+def show_pivot(title: str, column: str, text_column: str = "bar_label",
+               timeframes: list[str] = TF_LABELS) -> None:
     """Cell text = `text_column`; cell colour = the trend value in `column`
     (green Bullish, red Bearish, grey Neutral)."""
     idx = [s for s in symbols if s in set(detail["symbol"])]
-    cols = [t for t in TF_LABELS if t in set(detail["timeframe"])]
+    cols = [t for t in timeframes if t in set(detail["timeframe"])]
 
     def pivot(values: str) -> pd.DataFrame:
         p = detail.pivot(index="symbol", columns="timeframe", values=values).reindex(index=idx, columns=cols)
@@ -229,11 +234,11 @@ def show_pivot(title: str, column: str, text_column: str = "bar_label") -> None:
         f"<tbody>{body}</tbody></table></div>",
         unsafe_allow_html=True)
 
-col_macd, col_smc = st.columns([2, 3])   # SMC cells hold longer text, so that side is wider
+col_macd, col_smc = st.columns(2)
 with col_macd:
     show_pivot("macd", "macd_trend")
 with col_smc:
-    show_pivot("SMC structure", "smc_trend", "smc_label")
+    show_pivot("SMC structure", "smc_trend", "smc_label", SMC_LABELS)
 st.caption("Colour: green = Bullish, red = Bearish, grey = Neutral. Times are ET. "
            "macd: start of the last closed bar. SMC: latest BOS / CHoCH, direction, and start of the "
            "candle that closed beyond the level ('-' = no structure event).")

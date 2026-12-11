@@ -14,6 +14,7 @@ Page order: MACD and SMC structure tables -> price levels (PDH/PDL, pre-market, 
 Debug mode: tick "Debug: as-of time" to see the bias exactly as it would have
 looked at a past Eastern date/time (only bars closed by then are used).
 """
+import dataclasses
 import datetime as dt
 import html
 import re
@@ -130,9 +131,10 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
             notes.append(f"{symbol} {label}: only {len(frame)} closed bars (need {MIN_BARS}).")
             continue
         snap = latest_snapshot(compute_bias(frame))
-        smc = {}
+        smc, swings = {}, {"swing_high": None, "swing_low": None}
         if label in SMC_LABELS:
-            events, _ = find_structure(frame, PIVOT_BARS[label])   # every BOS / CHoCH, oldest first
+            events, state = find_structure(frame, PIVOT_BARS[label])   # every BOS / CHoCH, oldest first
+            swings = {"swing_high": state["last_high"], "swing_low": state["last_low"]}   # latest unbroken swings
             if not events.empty:
                 last = events.iloc[-1]
                 # latest direction per event type; they differ when a CHoCH has no BOS confirming it yet
@@ -140,7 +142,7 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
                 smc = {"smc_event": last["event"], "smc_trend": last["direction"], "smc_time": last["time"],
                        "smc_color": "Neutral" if by_type.nunique() > 1 else last["direction"]}
         rows.append({"symbol": symbol, "timeframe": label, "data_through": base_last_end, **snap,
-                     "smc_trend": None, "smc_event": None, "smc_time": None, "smc_color": None, **smc})
+                     "smc_trend": None, "smc_event": None, "smc_time": None, "smc_color": None, **smc, **swings})
     return rows, notes, levels_info
 
 
@@ -230,7 +232,7 @@ def show_pivot(title: str, column: str, text_column: str = "bar_label",
     st.markdown(
         "<style>.tf-wrap{overflow-x:auto}"
         ".tf{border-collapse:collapse;font-size:0.78rem;width:auto}"
-        ".tf th,.tf td{white-space:nowrap;padding:1px 3px;text-align:center;"
+        ".tf th,.tf td{white-space:nowrap;padding:5px 8px;text-align:center;"
         "border:1px solid rgba(128,128,128,.3)}</style>"
         f"<div class='tf-wrap'><table class='tf'><thead><tr>{head}</tr></thead>"
         f"<tbody>{body}</tbody></table></div>",
@@ -262,6 +264,18 @@ def _beyond_note(summ: dict, bias: str) -> str:
             f"watch retest of {lbl} {px:.2f}")
 
 
+def _with_swings(sr, sym: str):
+    """Copy of `sr` with the SMC swing highs / lows (SH / SL + timeframe) added to the named
+    levels, so levels_summary ranks and merges them together with PDH, PMH, etc."""
+    extra = []
+    for tf, short in (("15 min", "15m"), ("1 hr", "1h"), ("4 hr", "4h")):
+        row = detail[(detail["symbol"] == sym) & (detail["timeframe"] == tf)]
+        for prefix, col in (("SH", "swing_high"), ("SL", "swing_low")):
+            if not row.empty and pd.notna(row[col].iloc[0]):
+                extra.append((f"{prefix}{short}", float(row[col].iloc[0])))
+    return dataclasses.replace(sr, named=sr.named + tuple(extra))
+
+
 def show_price_levels() -> None:
     st.subheader("Price levels")
     rows = []
@@ -269,7 +283,7 @@ def show_price_levels() -> None:
         info = levels_by_symbol.get(sym)
         if not info:
             continue
-        summ = levels_summary(info["sr"], info["last_close"])
+        summ = levels_summary(_with_swings(info["sr"], sym), info["last_close"])
         b = detail.loc[(detail["symbol"] == sym) & (detail["timeframe"] == "15 min"), "overall_bias"]
         rows.append({"Symbol": sym, "Price": f"{info['last_close']:,.2f}", "Levels": summ["text"],
                      "Note": _beyond_note(summ, b.iloc[0] if not b.empty else "Neutral")})
@@ -292,6 +306,8 @@ def show_price_levels() -> None:
         f"<div class='lvl-wrap'><table class='lvl'><thead><tr>{head}</tr></thead>"
         f"<tbody>{body}</tbody></table></div>",
         unsafe_allow_html=True)
+    st.caption("SH / SL = latest unbroken SMC swing high / low on 15m, 1h or 4h. "
+               "Levels within 0.03% are merged (e.g. PDH+SH1h).")
     if asof_et is not None:   # debug: say exactly which level families the as-of data supports
         avail = list(dict.fromkeys(k for s_ in symbols if levels_by_symbol.get(s_)
                                    for k in levels_by_symbol[s_]["sr"].labeled() if k != "P"))

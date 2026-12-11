@@ -229,8 +229,8 @@ def show_pivot(title: str, column: str, text_column: str = "bar_label",
         for sym in idx)
     st.markdown(
         "<style>.tf-wrap{overflow-x:auto}"
-        ".tf{border-collapse:collapse;font-size:0.78rem;width:100%}"
-        ".tf th,.tf td{white-space:nowrap;padding:2px 6px;text-align:center;"
+        ".tf{border-collapse:collapse;font-size:0.78rem;width:auto}"
+        ".tf th,.tf td{white-space:nowrap;padding:1px 3px;text-align:center;"
         "border:1px solid rgba(128,128,128,.3)}</style>"
         f"<div class='tf-wrap'><table class='tf'><thead><tr>{head}</tr></thead>"
         f"<tbody>{body}</tbody></table></div>",

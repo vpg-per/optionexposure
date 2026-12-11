@@ -34,7 +34,7 @@ from service.biasCalculator import (
     latest_snapshot,
     resample_anchored,
 )
-from service.structureAnalyzer import LOOKBACK_DAYS, structure_row   # LOOKBACK_DAYS: same history as the scanner
+from service.structureAnalyzer import LOOKBACK_DAYS, PIVOT_BARS, find_structure   # LOOKBACK_DAYS: same history as the scanner
 
 st.set_page_config(page_title="Dashboard", layout="wide")
 st.title("Dashboard")
@@ -132,13 +132,15 @@ def load_symbol_bias(symbol: str, refresh_key: int, asof_iso: str | None,
         snap = latest_snapshot(compute_bias(frame))
         smc = {}
         if label in SMC_LABELS:
-            smc, skipped = structure_row(symbol, base, label, rule)   # BOS / CHoCH
-            if skipped:
-                notes.append(skipped)
-            smc = smc or {}
+            events, _ = find_structure(frame, PIVOT_BARS[label])   # every BOS / CHoCH, oldest first
+            if not events.empty:
+                last = events.iloc[-1]
+                # latest direction per event type; they differ when a CHoCH has no BOS confirming it yet
+                by_type = events.groupby("event")["direction"].last()
+                smc = {"smc_event": last["event"], "smc_trend": last["direction"], "smc_time": last["time"],
+                       "smc_color": "Neutral" if by_type.nunique() > 1 else last["direction"]}
         rows.append({"symbol": symbol, "timeframe": label, "data_through": base_last_end, **snap,
-                     "smc_trend": smc.get("trend"), "smc_event": smc.get("event"),
-                     "smc_time": smc.get("event_time")})
+                     "smc_trend": None, "smc_event": None, "smc_time": None, "smc_color": None, **smc})
     return rows, notes, levels_info
 
 
@@ -238,10 +240,11 @@ col_macd, col_smc = st.columns(2)
 with col_macd:
     show_pivot("macd", "macd_trend")
 with col_smc:
-    show_pivot("SMC structure", "smc_trend", "smc_label", SMC_LABELS)
+    show_pivot("SMC structure", "smc_color", "smc_label", SMC_LABELS)
 st.caption("Colour: green = Bullish, red = Bearish, grey = Neutral. Times are ET. "
            "macd: start of the last closed bar. SMC: latest BOS / CHoCH, direction, and start of the "
-           "candle that closed beyond the level ('-' = no structure event).")
+           "candle that closed beyond the level ('-' = no structure event). "
+           "SMC grey = the latest CHoCH and BOS point in opposite directions.")
 
 
 # --------------------------------------------------------------------------

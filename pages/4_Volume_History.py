@@ -38,6 +38,67 @@ from service.uiCommon import PRESETS, pick_symbol, save_snapshots
 st.set_page_config(page_title="Volume", layout="wide")
 
 # --------------------------------------------------------------------------
+# Price vs put-call-ratio "sync" state (background bands on the chart)
+#   price up   + PCR down -> bull     (calls leading, in sync)
+#   price down + PCR up   -> bear     (puts leading, in sync)
+#   price up   + PCR up   -> div_up   (out of sync: rally hedged / doubted)
+#   price down + PCR down -> div_down (out of sync: selling without put demand)
+#   small move on either  -> None     (noise, no band)
+# --------------------------------------------------------------------------
+SYNC_PRICE_THR_PCT = 0.02   # min |price change| between snapshots, in %
+SYNC_PCR_THR = 0.005        # min |PCR change| between snapshots
+SYNC_ALPHA = 0.18
+SYNC_STYLE = {              # state -> (colour, short label, description)
+    "bull":     ("#2ECC71", "In sync - bullish",  "price up, PCR down"),
+    "bear":     ("#E74C3C", "In sync - bearish",  "price down, PCR up"),
+    "div_up":   ("#95A5A6", "Out of sync",        "price up, PCR up"),
+    "div_down": ("#8E44AD", "Out of sync",        "price down, PCR down"),
+}
+
+
+def _rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def sync_states(df_plot: pd.DataFrame) -> list[tuple]:
+    """One (x0, x1, state) per gap between consecutive snapshots that have both a
+    spot and a put-call ratio. state is None when either move is below its threshold."""
+    d = df_plot.dropna(subset=["spot", "put_call_ratio"]).reset_index(drop=True)
+    out = []
+    for i in range(1, len(d)):
+        prev_spot = float(d["spot"].iloc[i - 1])
+        if not prev_spot:
+            continue
+        p = (float(d["spot"].iloc[i]) - prev_spot) / prev_spot * 100
+        s = float(d["put_call_ratio"].iloc[i] - d["put_call_ratio"].iloc[i - 1])
+        if abs(p) < SYNC_PRICE_THR_PCT or abs(s) < SYNC_PCR_THR:
+            state = None
+        elif p > 0 and s < 0:
+            state = "bull"
+        elif p < 0 and s > 0:
+            state = "bear"
+        elif p > 0:
+            state = "div_up"
+        else:
+            state = "div_down"
+        out.append((d["downloaded_at"].iloc[i - 1], d["downloaded_at"].iloc[i], state))
+    return out
+
+
+def merge_sync_bands(states: list[tuple]) -> list[tuple]:
+    """Merge neighbouring gaps with the same state and drop noise, so the chart
+    gets few shapes."""
+    merged = []
+    for x0, x1, state in states:
+        if merged and merged[-1][2] == state and merged[-1][1] == x0:
+            merged[-1] = (merged[-1][0], x1, state)
+        else:
+            merged.append((x0, x1, state))
+    return [m for m in merged if m[2]]
+
+# --------------------------------------------------------------------------
 # Controls (main page, not sidebar): these only apply to this page
 # --------------------------------------------------------------------------
 st.title("Volume History")
@@ -108,9 +169,19 @@ pcr_rev = pcr_reversal_info(df)
 
 # Rate of change of the put-call ratio: latest snapshot vs the one before it
 # (only snapshots that have a ratio count), so it updates as new data is read.
-m_latest, m_change, m_prev, m_rev = st.columns(4)
+sync_raw = sync_states(df)
+sync_bands = merge_sync_bands(sync_raw)
+latest_sync = sync_raw[-1][2] if sync_raw else None
+
+m_latest, m_change, m_prev, m_rev, m_sync = st.columns(5)
 render_change_metrics(pcr_info, (m_latest, m_change, m_prev))
 render_reversal_metric(pcr_rev, m_rev)  # only when the latest snapshot flipped the ratio's direction
+if latest_sync:
+    _, sync_label, sync_desc = SYNC_STYLE[latest_sync]
+    m_sync.metric("Price vs PCR (latest)", sync_label, help=sync_desc)
+else:
+    m_sync.metric("Price vs PCR (latest)", "Neutral",
+                  help="Latest price or PCR move is below the noise threshold, or not enough snapshots.")
 
 fig = go.Figure()
 fig.add_trace(go.Scatter(x=df["downloaded_at"], y=df["spot"], name=f"{ticker} spot",
@@ -126,6 +197,10 @@ if pcr_info["label"]:
         showarrow=True, arrowhead=0, arrowcolor=pcr_info["color"], ax=0, ay=-35,
     )
 
+for x0, x1, state in sync_bands:
+    fig.add_vrect(x0=x0, x1=x1, fillcolor=_rgba(SYNC_STYLE[state][0], SYNC_ALPHA),
+                  line_width=0, layer="below")
+
 fig.update_layout(
     template="plotly_dark",
     xaxis=dict(title="Snapshot time (Eastern time)",     tickformat="%H:%M",    hoverformat="%H:%M",),
@@ -137,6 +212,14 @@ fig.update_layout(
     hovermode="x unified",
 )
 st.plotly_chart(fig, use_container_width=True)
+st.caption(
+    "Background bands: "
+    "🟩 price up + PCR down (in sync, bullish) · "
+    "🟥 price down + PCR up (in sync, bearish) · "
+    "⬜ price up + PCR up (out of sync, gray) · "
+    "🟪 price down + PCR down (out of sync). "
+    f"No band = move below noise threshold (price {SYNC_PRICE_THR_PCT}%, PCR {SYNC_PCR_THR})."
+)
 
 # --------------------------------------------------------------------------
 # PNG download helper (matplotlib backend -- no browser / kaleido needed)
@@ -148,6 +231,9 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
 
     x = df_plot["downloaded_at"]
 
+    for x0, x1, state in merge_sync_bands(sync_states(df_plot)):
+        ax_price.axvspan(x0, x1, color=SYNC_STYLE[state][0], alpha=SYNC_ALPHA, linewidth=0, zorder=0)
+
     ax_price.plot(x, df_plot["spot"], color="#2E86FF", linewidth=2, marker="o", label=f"{ticker_label} spot")
     pcr = df_plot["put_call_ratio"]
     ax_vol.plot(x[pcr.notna()], pcr.dropna(), color="#F39C12", linewidth=2, marker="o", label=f"Put-call ratio ({scope_text})")
@@ -158,6 +244,8 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
     ax_price.set_title(f"{ticker_label} ({scope_text}) -- spot price & put-call ratio over time")
 
     info = pcr_change_info(df_plot)
+    png_sync = sync_states(df_plot)
+    png_sync_state = png_sync[-1][2] if png_sync else None
     if info["label"]:
         ax_vol.annotate(
             info["label"], xy=(info["x"], info["y"]), xytext=(0, 20), textcoords="offset points",
@@ -181,6 +269,7 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
         "PCR_CURTIME" : "NA" if info["x"] is None else f"{info['x']}",
         "PCR_CURRENT" : "NA" if info["y"] is None else f"{info['y']}",
         "PCR_LAST" : "NA" if info["prev_y"] is None else f"{info['prev_y']}",
+        "PCR_SYNC": png_sync_state or "none",
     }
     fig_mpl.savefig(buf, format="png", dpi=dpi, bbox_inches="tight", metadata=png_meta)
     plt.close(fig_mpl)

@@ -262,6 +262,38 @@ call_vals = df[call_col]
 put_vals = df[put_col] if is_gex else -df[put_col]
 put_hover = put_vals.abs() if not is_gex else put_vals
 
+# --- Compact labels on the big bars (visible without hovering) -------------
+BIG_BAR_SHARE = 0.25  # label bars at least this fraction of the largest bar
+
+
+def _compact(value: float) -> str:
+    """1234 -> 1.2K, 2500000 -> 2.5M. GEX values arrive in $ millions."""
+    v = abs(value) * (1_000_000 if is_gex else 1)
+    sign = "-" if is_gex and value < 0 else ""
+    prefix = "$" if is_gex else ""
+    for size, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if v >= size * 0.99995:  # so 999,999 shows as 1M, not 1000K
+            return f"{sign}{prefix}{round(v / size, 1):g}{suffix}"
+    return f"{sign}{prefix}{v:.0f}"
+
+
+largest = max(call_vals.abs().max(), put_vals.abs().max()) if not df.empty else 0
+
+
+def _labels(values):
+    return [
+        _compact(v) if largest > 0 and abs(v) >= BIG_BAR_SHARE * largest else ""
+        for v in values
+    ]
+
+label_style = dict(
+    textposition="inside",
+    insidetextanchor="end",
+    textangle=0,
+    textfont=dict(size=12),
+    constraintext="none",  # stops Plotly shrinking labels to fit
+)
+
 # --- Horizontal bar chart: price on y-axis, metric on x-axis ---------------
 fig = go.Figure()
 
@@ -270,6 +302,7 @@ fig.add_bar(
     orientation="h",
     name=f"Call {metric}",
     marker_color="#1D9E75",
+    text=_labels(call_vals), **label_style,
     hovertemplate=f"Strike %{{y}}<br>Call {metric} {hover_fmt}<extra></extra>",
 )
 fig.add_bar(
@@ -278,6 +311,7 @@ fig.add_bar(
     name=f"Put {metric}",
     marker_color="#D85A30",
     customdata=put_hover,
+    text=_labels(put_vals), **label_style,
     hovertemplate=f"Strike %{{y}}<br>Put {metric} "
                   + ("$%{customdata:.1f}mm" if is_gex else "%{customdata:,.0f}")
                   + "<extra></extra>",

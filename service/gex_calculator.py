@@ -258,6 +258,17 @@ def cboe_json_to_dataframe(payload: dict) -> tuple[pd.DataFrame, float]:
     return df, spot
 
 
+def parse_quote_time(payload: dict) -> dt.datetime | None:
+    """CBOE's `last_trade_time` of the underlying as naive Eastern time, or None
+    if it is missing or unreadable."""
+    ts = pd.to_datetime(payload["data"].get("last_trade_time"), errors="coerce")
+    if pd.isna(ts):
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(EASTERN_TZ).tz_localize(None)
+    return ts.to_pydatetime()
+
+
 # --------------------------------------------------------------------------
 # Fetch (raw chain only -- cheap to re-slice afterwards without refetching)
 # --------------------------------------------------------------------------
@@ -272,6 +283,7 @@ class ChainData:
     saved_json_path: str | None = None   # path the raw payload was written to, if any
     call_volume: int = 0     # total call volume, all strikes/expirations
     put_volume: int = 0      # total put volume, all strikes/expirations
+    quote_time: dt.datetime | None = None   # CBOE last_trade_time (Eastern, naive)
 
 
 def fetch_chain(
@@ -315,7 +327,7 @@ def fetch_chain(
     # Drop anything already expired (keep same-day/0DTE, which is still live
     # for the whole trading day -- compare calendar dates, not exact
     # timestamps, since parsed expiries carry no time-of-day component).
-    raw = raw[raw["expiry"].dt.date >= now.date()].copy()
+    raw = raw[raw["expiry"].dt.date >= utc_naive_to_eastern_naive(now).date()].copy()
     if raw.empty:
         raise ValueError(f"No upcoming expirations found for '{ticker}' ({symbol}).")
 
@@ -348,6 +360,7 @@ def fetch_chain(
         saved_json_path=saved_json_path,
         call_volume=call_volume,
         put_volume=put_volume,
+        quote_time=parse_quote_time(payload),
     )
 
 

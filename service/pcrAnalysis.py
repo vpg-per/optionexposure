@@ -27,6 +27,11 @@ def load_pcr_snapshots(symbol: str, day: dt.date, scope: str,
     """Snapshots for `symbol` on Eastern market date `day`.
     `until` (naive or tz-aware Eastern) keeps only snapshots taken at or before it."""
     df = load_snapshots(symbol, day, scope)
+    if not df.empty:
+        # Refetching an unchanged quote repeats its time: keep one row per time.
+        df = (df.sort_values("downloaded_at", kind="stable")
+                .drop_duplicates("downloaded_at", keep="last")
+                .reset_index(drop=True))
     if until is not None and not df.empty:
         cutoff = pd.Timestamp(until)
         if cutoff.tzinfo is not None:

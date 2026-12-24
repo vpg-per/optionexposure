@@ -5,10 +5,17 @@
 """
 from __future__ import annotations
 
+import datetime as dt
+
 import streamlit as st
 
 from service.db import insert_snapshot
-from service.gex_calculator import CBOE_INDEX_SYMBOLS, volume_by_scope
+from service.gex_calculator import (
+    CBOE_INDEX_SYMBOLS,
+    EASTERN_TZ,
+    utc_naive_to_eastern_naive,
+    volume_by_scope,
+)
 
 # label -> (ticker, is_index); None = custom symbol typed by the user
 PRESETS = {
@@ -51,14 +58,34 @@ def pick_symbol(preset_label: str, custom_default: str = "SPY",
     return ticker, is_index
 
 
+def market_time_utc(chain) -> dt.datetime | None:
+    """Time to store for a snapshot (naive UTC): CBOE's quote time, so charts show
+    market time rather than download time.
+
+    Returns None when the quote is from an earlier day (pre-market, weekend,
+    holiday), so today's expiry scopes are not filed under a previous session.
+    Falls back to the download time if the quote time is missing or is in the
+    future (which would mean it is not in Eastern time)."""
+    fetched = utc_naive_to_eastern_naive(chain.as_of)
+    quote = chain.quote_time
+    if quote is None or quote > fetched + dt.timedelta(minutes=2):
+        return chain.as_of
+    if quote.date() != fetched.date():
+        return None
+    return quote.replace(tzinfo=EASTERN_TZ).astimezone(dt.timezone.utc).replace(tzinfo=None)
+
+
 def save_snapshots(chain, source: str) -> None:
     """One DB row per scope (All / 0DTE / 1DTE / This Friday) so history builds
     up for every view. Raises on DB errors; callers decide how to report them."""
+    snapshot_at = market_time_utc(chain)
+    if snapshot_at is None:
+        return
     for code, (c_vol, p_vol) in volume_by_scope(chain).items():
         insert_snapshot(
             symbol=chain.ticker,
             scope=code,
-            snapshot_at_utc=chain.as_of,
+            snapshot_at_utc=snapshot_at,
             spot=chain.spot,
             call_volume=c_vol,
             put_volume=p_vol,

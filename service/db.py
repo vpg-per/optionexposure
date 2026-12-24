@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+from contextlib import closing
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -60,8 +61,9 @@ def insert_snapshot(
     """
     Insert one snapshot row. `snapshot_at_utc` is a naive-UTC datetime (same
     convention as ChainData.as_of). `scope` is which expirations the volume
-    totals cover: "ALL", "0DTE", "1DTE" or "FRI". Returns True if a row was
-    inserted, False if (symbol, scope, snapshot_at) already existed.
+    totals cover: "ALL", "0DTE", "1DTE" or "FRI". If (symbol, scope,
+    snapshot_at) already exists, the row is updated with the newer values.
+    Returns True if a row was inserted or updated.
     """
     ts = snapshot_at_utc.replace(microsecond=0, tzinfo=dt.timezone.utc)
     trade_date = ts.astimezone(EASTERN).date()
@@ -72,9 +74,14 @@ def insert_snapshot(
             (symbol, scope, snapshot_at, trade_date, spot, call_volume, put_volume,
              put_call_ratio, source)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (symbol, scope, snapshot_at) DO NOTHING
+        ON CONFLICT (symbol, scope, snapshot_at) DO UPDATE SET
+            spot = EXCLUDED.spot,
+            call_volume = EXCLUDED.call_volume,
+            put_volume = EXCLUDED.put_volume,
+            put_call_ratio = EXCLUDED.put_call_ratio,
+            source = EXCLUDED.source
     """
-    with get_connection() as conn, conn.cursor() as cur:
+    with closing(get_connection()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             sql,
             (symbol.upper(), scope, ts, trade_date, spot, int(call_volume), int(put_volume), pcr, source),
@@ -95,7 +102,7 @@ def load_snapshots(symbol: str, trade_date: dt.date, scope: str = "ALL") -> pd.D
         WHERE symbol = %s AND scope = %s AND trade_date = %s
         ORDER BY snapshot_at
     """
-    with get_connection() as conn, conn.cursor() as cur:
+    with closing(get_connection()) as conn, conn, conn.cursor() as cur:
         cur.execute(sql, (symbol.upper(), scope, trade_date))
         rows = cur.fetchall()
         cols = [c.name for c in cur.description]

@@ -203,7 +203,7 @@ for x0, x1, state in sync_bands:
 
 fig.update_layout(
     template="plotly_dark",
-    xaxis=dict(title="Snapshot time (Eastern time)",     tickformat="%H:%M",    hoverformat="%H:%M",),
+    xaxis=dict(title="Market data time (Eastern time)",     tickformat="%H:%M",    hoverformat="%H:%M",),
     yaxis=dict(title=f"{ticker} spot price", side="left"),
     yaxis2=dict(title=f"Put-call ratio ({scope_label})", side="right", tickformat=".2f", overlaying="y", showgrid=False),
     legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
@@ -238,7 +238,7 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
     pcr = df_plot["put_call_ratio"]
     ax_vol.plot(x[pcr.notna()], pcr.dropna(), color="#F39C12", linewidth=2, marker="o", label=f"Put-call ratio ({scope_text})")
 
-    ax_price.set_xlabel("Snapshot time (Eastern time)")
+    ax_price.set_xlabel("Market data time (Eastern time)")
     ax_price.set_ylabel(f"{ticker_label} spot price", color="#2E86FF")
     ax_vol.set_ylabel(f"Put-call ratio ({scope_text})")
     ax_price.set_title(f"{ticker_label} ({scope_text}) -- spot price & put-call ratio over time")

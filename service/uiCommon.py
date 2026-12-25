@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 
 import streamlit as st
 
@@ -16,6 +17,8 @@ from service.gex_calculator import (
     utc_naive_to_eastern_naive,
     volume_by_scope,
 )
+
+logger = logging.getLogger(__name__)
 
 # label -> (ticker, is_index); None = custom symbol typed by the user
 PRESETS = {
@@ -62,14 +65,24 @@ def market_time_utc(chain) -> dt.datetime | None:
     """Time to store for a snapshot (naive UTC): CBOE's quote time, so charts show
     market time rather than download time.
 
-    Returns None when the quote is from an earlier day (pre-market, weekend,
-    holiday), so today's expiry scopes are not filed under a previous session.
-    Falls back to the download time if the quote time is missing or is in the
-    future (which would mean it is not in Eastern time)."""
+    Returns None (skip the snapshot) when:
+      - the quote time is missing or unreadable,
+      - it is more than 2 minutes after the download time (which would mean it
+        is not in Eastern time), or
+      - it is from an earlier day (pre-market, weekend, holiday), so today's
+        expiry scopes are not filed under a previous session.
+    The download time is never used instead: the feed is delayed, so it would
+    place the point at the wrong market time. The first two cases are logged."""
     fetched = utc_naive_to_eastern_naive(chain.as_of)
     quote = chain.quote_time
-    if quote is None or quote > fetched + dt.timedelta(minutes=2):
-        return chain.as_of
+    if quote is None:
+        logger.warning("%s: snapshot skipped, no readable last_trade_time (downloaded %s ET)",
+                       chain.ticker, fetched.strftime("%Y-%m-%d %H:%M:%S"))
+        return None
+    if quote > fetched + dt.timedelta(minutes=2):
+        logger.warning("%s: snapshot skipped, last_trade_time %s is ahead of download time %s ET",
+                       chain.ticker, quote, fetched.strftime("%Y-%m-%d %H:%M:%S"))
+        return None
     if quote.date() != fetched.date():
         return None
     return quote.replace(tzinfo=EASTERN_TZ).astimezone(dt.timezone.utc).replace(tzinfo=None)

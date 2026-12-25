@@ -114,7 +114,7 @@ ctl_symbol, ctl_date, ctl_live, ctl_refresh = st.columns(
 preset_label = ctl_symbol.selectbox("Symbol", list(PRESETS.keys()), index=0)
 view_date = ctl_date.date_input("Market date (Eastern)", value=today_eastern)
 fetch_live = ctl_live.checkbox("Retrieve data", value=True)
-ctl_refresh.button("Refresh", type="primary", use_container_width=True)  # any click reruns the script
+ctl_refresh.button("Refresh", type="primary", width="stretch")  # any click reruns the script
 
 ticker, is_index = pick_symbol(preset_label)
 
@@ -211,7 +211,7 @@ fig.update_layout(
     margin=dict(t=60, b=40, l=60, r=60),
     hovermode="x unified",
 )
-st.plotly_chart(fig, use_container_width=True)
+st.plotly_chart(fig, width="stretch")
 st.caption(
     "Background bands: "
     "🟩 price up + PCR down (in sync, bullish) · "
@@ -284,7 +284,7 @@ st.download_button(
     data=png_bytes,
     file_name=f"{ticker}_{scope}_PCRHistory_{view_date.strftime('%Y%m%d')}_{eastern_now.strftime('%H%M')}.png",
     mime="image/png",
-    use_container_width=True,
+    width="stretch",
 )
 
 # Last 5 most recent rows as a plain-text table
@@ -299,7 +299,7 @@ st.download_button(
     data=recent_text,
     file_name=f"{ticker}_{scope}_last5_{view_date.strftime('%Y%m%d')}_{eastern_now.strftime('%H%M')}.txt",
     mime="text/plain",
-    use_container_width=True,
+    width="stretch",
 )
 
 st.caption(
@@ -308,4 +308,4 @@ st.caption(
 )
 
 with st.expander("Raw snapshot data"):
-    st.dataframe(df, use_container_width=True)
+    st.dataframe(df, width="stretch")

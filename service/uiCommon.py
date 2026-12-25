@@ -20,6 +20,17 @@ from service.gex_calculator import (
 
 logger = logging.getLogger(__name__)
 
+
+def _drop_connection_reset(record: logging.LogRecord) -> bool:
+    """Hide the harmless Windows asyncio traceback (WinError 10054) logged when
+    the browser drops a connection. Every other asyncio error is still logged."""
+    error = record.exc_info[1] if record.exc_info else None
+    return not (isinstance(error, ConnectionResetError)
+                and "_call_connection_lost" in record.getMessage())
+
+
+logging.getLogger("asyncio").addFilter(_drop_connection_reset)
+
 # label -> (ticker, is_index); None = custom symbol typed by the user
 PRESETS = {
     "SPY": ("SPY", False),

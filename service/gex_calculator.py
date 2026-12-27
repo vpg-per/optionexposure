@@ -284,6 +284,7 @@ class ChainData:
     call_volume: int = 0     # total call volume, all strikes/expirations
     put_volume: int = 0      # total put volume, all strikes/expirations
     quote_time: dt.datetime | None = None   # CBOE last_trade_time (Eastern, naive)
+    iv30: float | None = None   # CBOE 30-day implied volatility, in percent
 
 
 def fetch_chain(
@@ -361,6 +362,7 @@ def fetch_chain(
         call_volume=call_volume,
         put_volume=put_volume,
         quote_time=parse_quote_time(payload),
+        iv30=payload["data"].get("iv30"),
     )
 
 
@@ -436,6 +438,26 @@ def volume_by_scope(chain: "ChainData") -> dict:
             int(sub.loc[sub["type"] == "call", "volume"].sum()),
             int(sub.loc[sub["type"] == "put", "volume"].sum()),
         )
+    return out
+
+
+def atm_iv_by_scope(chain: "ChainData") -> dict:
+    """{scope_code: implied volatility in percent}. "ALL" is CBOE's iv30; the other
+    scopes are at-the-money IV: the mean of call and put IV at the strike nearest
+    spot. A scope is omitted when there is no usable IV."""
+    today = utc_naive_to_eastern_naive(chain.as_of).date()
+    exp_dates = chain.raw["expiry"].dt.date
+    fridays = [d for d in exp_dates.unique() if d.weekday() == 4 and d >= today]
+    days = {"0DTE": today, "1DTE": today + dt.timedelta(days=1),
+            "FRI": min(fridays, default=None)}
+
+    out = {"ALL": float(chain.iv30)} if chain.iv30 else {}
+    for code, day in days.items():
+        quoted = chain.raw[(exp_dates == day) & (chain.raw["iv"] > 0)]
+        if quoted.empty:
+            continue
+        dist = (quoted["strike"] - chain.spot).abs()
+        out[code] = float(quoted.loc[dist == dist.min(), "iv"].mean()) * 100
     return out
 
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import logging
 
 import streamlit as st
@@ -14,6 +15,7 @@ from service.db import insert_snapshot
 from service.gex_calculator import (
     CBOE_INDEX_SYMBOLS,
     EASTERN_TZ,
+    atm_iv_by_scope,
     utc_naive_to_eastern_naive,
     volume_by_scope,
 )
@@ -105,7 +107,11 @@ def save_snapshots(chain, source: str) -> None:
     snapshot_at = market_time_utc(chain)
     if snapshot_at is None:
         return
+    ivs = atm_iv_by_scope(chain)
+    # IV is stored only once db.insert_snapshot accepts `atm_iv`.
+    stores_iv = "atm_iv" in inspect.signature(insert_snapshot).parameters
     for code, (c_vol, p_vol) in volume_by_scope(chain).items():
+        extra = {"atm_iv": ivs.get(code)} if stores_iv else {}
         insert_snapshot(
             symbol=chain.ticker,
             scope=code,
@@ -114,4 +120,5 @@ def save_snapshots(chain, source: str) -> None:
             call_volume=c_vol,
             put_volume=p_vol,
             source=source,
+            **extra,
         )

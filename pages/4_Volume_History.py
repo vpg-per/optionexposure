@@ -3,7 +3,7 @@ pages/2_Volume_History.py
 
 Second page of the GEX dashboard app. Reads spot price, call volume and put
 volume snapshots for the chosen symbol from the Neon database table
-(written by the main dashboard page each time it loads/refreshes a chain)
+(saved from this page when "Save snapshot" is ticked and Refresh is clicked)
 and plots:
 
     - Spot price      (blue line,   left y-axis)
@@ -105,8 +105,9 @@ ctl_symbol, ctl_date, ctl_live, ctl_refresh = st.columns(
 
 preset_label = ctl_symbol.selectbox("Symbol", list(PRESETS.keys()), index=0)
 view_date = ctl_date.date_input("Market date (Eastern)", value=today_eastern)
-fetch_live = ctl_live.checkbox("Retrieve data", value=True)
-ctl_refresh.button("Refresh", type="primary", width="stretch")  # any click reruns the script
+fetch_live = ctl_live.checkbox("Save snapshot", value=False)
+# A snapshot is saved only on the run started by this click, with the box ticked.
+refresh_clicked = ctl_refresh.button("Refresh", type="primary", width="stretch")
 
 ticker, is_index = pick_symbol(preset_label)
 
@@ -131,7 +132,7 @@ st.subheader(f"{ticker} ({scope_label}) -- History over time")
 # 1) Optionally pull + store a fresh live snapshot
 # --------------------------------------------------------------------------
 
-if fetch_live:
+if fetch_live and refresh_clicked:
     with st.spinner(f"Fetching latest chain for {ticker}..."):
         try:
             chain = fetch_chain(ticker=ticker, is_index=is_index, save_json=False)
@@ -151,7 +152,7 @@ except Exception as e:  # noqa: BLE001
 if df.empty:
     st.info(
         f"No {scope_label} snapshots in the database for {ticker} on {view_date}. "
-        "Tick **Retrieve data** to store a snapshot now (0DTE / 1DTE / This Friday "
+        "Tick **Save snapshot** and click **Refresh** to store one now (0DTE / 1DTE / This Friday "
         "history only exists from when this feature was added)."
     )
     st.stop()

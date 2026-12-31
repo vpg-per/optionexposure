@@ -7,8 +7,8 @@ volume snapshots for the chosen symbol from the Neon database table
 and plots:
 
     - Spot price      (blue line,   left y-axis)
-    - Put-call ratio  (orange line, right y-axis)  = put volume / call volume
-    - Implied vol.    (pink dotted line, second right y-axis), in percent
+    - Put-call ratio  (orange dotted line, right y-axis)  = put volume / call volume
+    - Implied vol.    (pink solid line, second right y-axis), in percent
 
 X-axis = snapshot time (Eastern). Defaults to today's market date (Eastern).
 """
@@ -31,9 +31,10 @@ from service.gex_calculator import (
 from service.pcrAnalysis import (
     load_pcr_snapshots,
     pcr_change_info,
-    pcr_reversal_info,
 )
-from service.pcrView import render_change_metrics, render_reversal_metric
+from service.signals import (
+    IV_MIN, PCR_MIN, PRICE_PCT, STYLE, bands, steps,
+)
 from service.uiCommon import PRESETS, pick_symbol, save_snapshots
 
 st.set_page_config(page_title="Volume", layout="wide")
@@ -47,15 +48,6 @@ st.set_page_config(page_title="Volume", layout="wide")
 #   small move on either  -> None     (noise, no band)
 # --------------------------------------------------------------------------
 IV_COLOR = "#FF4FD8"
-SYNC_PRICE_THR_PCT = 0.02   # min |price change| between snapshots, in %
-SYNC_PCR_THR = 0.005        # min |PCR change| between snapshots
-SYNC_ALPHA = 0.18
-SYNC_STYLE = {              # state -> (colour, short label, description)
-    "bull":     ("#2ECC71", "In sync - bullish",  "price up, PCR down"),
-    "bear":     ("#E74C3C", "In sync - bearish",  "price down, PCR up"),
-    "div_up":   ("#95A5A6", "Out of sync",        "price up, PCR up"),
-    "div_down": ("#8E44AD", "Out of sync",        "price down, PCR down"),
-}
 
 
 def _rgba(hex_color: str, alpha: float) -> str:
@@ -63,42 +55,6 @@ def _rgba(hex_color: str, alpha: float) -> str:
     r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
     return f"rgba({r},{g},{b},{alpha})"
 
-
-def sync_states(df_plot: pd.DataFrame) -> list[tuple]:
-    """One (x0, x1, state) per gap between consecutive snapshots that have both a
-    spot and a put-call ratio. state is None when either move is below its threshold."""
-    d = df_plot.dropna(subset=["spot", "put_call_ratio"]).reset_index(drop=True)
-    out = []
-    for i in range(1, len(d)):
-        prev_spot = float(d["spot"].iloc[i - 1])
-        if not prev_spot:
-            continue
-        p = (float(d["spot"].iloc[i]) - prev_spot) / prev_spot * 100
-        s = float(d["put_call_ratio"].iloc[i] - d["put_call_ratio"].iloc[i - 1])
-        if abs(p) < SYNC_PRICE_THR_PCT or abs(s) < SYNC_PCR_THR:
-            state = None
-        elif p > 0 and s < 0:
-            state = "bull"
-        elif p < 0 and s > 0:
-            state = "bear"
-        elif p > 0:
-            state = "div_up"
-        else:
-            state = "div_down"
-        out.append((d["downloaded_at"].iloc[i - 1], d["downloaded_at"].iloc[i], state))
-    return out
-
-
-def merge_sync_bands(states: list[tuple]) -> list[tuple]:
-    """Merge neighbouring gaps with the same state and drop noise, so the chart
-    gets few shapes."""
-    merged = []
-    for x0, x1, state in states:
-        if merged and merged[-1][2] == state and merged[-1][1] == x0:
-            merged[-1] = (merged[-1][0], x1, state)
-        else:
-            merged.append((x0, x1, state))
-    return [m for m in merged if m[2]]
 
 def iv_change_info(df_plot: pd.DataFrame) -> dict:
     """Change in implied volatility (percentage points) between the last two
@@ -120,14 +76,18 @@ def iv_change_info(df_plot: pd.DataFrame) -> dict:
 
 # Reference table shown at the bottom of the page.
 TENDENCIES_TABLE = """
-| PCR | IV | Typical SPY price move | Common reading | What could mislead you |
+| Price | IV | PCR | Band | Reading |
 |---|---|---|---|---|
-| Up | Up | Down | Bearish: put activity rising and options getting pricier | Near a sharp low, extreme readings can come just before a bounce |
-| Down | Down | Up or grinding higher | Bullish or calm: call activity leading, less expected movement | Very low readings can mean complacency |
-| Up | Down | Flat to up | Mixed to mildly bullish: possibly put selling or routine hedging | Volume doesn't show whether puts were bought or sold |
-| Down | Up | Either way, often choppy | Caution: call chasing, or closing puts while expecting bigger swings | Common ahead of major news |
-| Flat | Up | Often down, or waiting on an event | Expected risk rising without a shift in volume | Scheduled data or Fed meetings can cause it |
-| Flat | Down | Often steady or up | Uncertainty is easing | 0DTE IV can swing for timing reasons alone |
+| Up | Down | Down | Dark green | Bullish, all in sync |
+| Up | Down | Up or flat | Light green | Bullish, in sync. If PCR is up: possibly put selling or routine hedging |
+| Down | Up | Up | Dark red | Bearish, all in sync |
+| Down | Up | Down or flat | Light red | Bearish, in sync. If PCR is down: call chasing, or closing puts |
+| Up | Up | Down | Dark amber | Rally with rising IV, calls leading. Caution: call chasing, or closing puts while expecting bigger swings |
+| Up | Up | Up or flat | Light amber | Rally with rising IV, caution |
+| Down | Down | Up | Dark purple | Fall with easing IV, puts leading: possibly put selling or routine hedging |
+| Down | Down | Down or flat | Light purple | Quiet pullback |
+| Up | Flat | Any | Gray-green | Price up, no IV signal |
+| Down | Flat | Any | Gray-red | Price down, no IV signal |
 """
 
 # --------------------------------------------------------------------------
@@ -209,57 +169,82 @@ if show_iv and not has_iv:
 # 3) Chart
 # --------------------------------------------------------------------------
 pcr_info = pcr_change_info(df)
-pcr_rev = pcr_reversal_info(df)
 
 # Rate of change of the put-call ratio: latest snapshot vs the one before it
 # (only snapshots that have a ratio count), so it updates as new data is read.
-sync_raw = sync_states(df)
-sync_bands = merge_sync_bands(sync_raw)
-latest_sync = sync_raw[-1][2] if sync_raw else None
+step_list = steps(df, scope)
+sync_bands = bands(step_list)
+latest = step_list[-1] if step_list else None
 
-# Smaller metric text so six metrics fit in one row.
+# Signal first, then the three readings behind it: price, IV and put-call ratio.
 st.markdown(
     "<style>[data-testid='stMetricValue'] {font-size: 1.4rem;}</style>",
     unsafe_allow_html=True,
 )
 iv_info = iv_change_info(df)
-m_latest, m_change, m_prev, m_rev, m_sync, m_iv = st.columns(6)
-render_change_metrics(pcr_info, (m_latest, m_change, m_prev))
-render_reversal_metric(pcr_rev, m_rev)  # only when the latest snapshot flipped the ratio's direction
-if latest_sync:
-    _, sync_label, sync_desc = SYNC_STYLE[latest_sync]
-    m_sync.metric("Price vs PCR (latest)", sync_label, help=sync_desc)
-else:
-    m_sync.metric("Price vs PCR (latest)", "Neutral",
-                  help="Latest price or PCR move is below the noise threshold, or not enough snapshots.")
+m_sync, m_spot, m_iv, m_pcr = st.columns([2, 1, 1, 1])
 
-iv_delta = None if iv_info["diff"] is None else f"{iv_info['diff']:+.2f} pts"
-m_iv.metric(
-    "IV (change)",
-    "n/a" if iv_info["current"] is None else f"{iv_info['current']:.2f}%",
-    delta=iv_delta,
-    # Rising IV is red, falling is green, matching the put-call ratio colours.
-    delta_color="off" if iv_info["state"] == "No change" else "inverse",
-    help="Latest stored IV and its change since the previous snapshot with an IV."
-    + ("" if iv_info["time"] is None else f" As of {iv_info['time']:%H:%M} ET."),
-)
+if latest is None:
+    m_sync.metric("Signal", "n/a")
+    m_sync.caption("Needs at least 2 snapshots.")
+elif not latest["key"]:
+    m_sync.metric("Signal", "Neutral")
+    m_sync.caption(f"Price moved less than {PRICE_PCT}%.")
+else:
+    m_sync.metric("Signal", STYLE[latest["key"]][2])
+
+spots = df.dropna(subset=["spot"])
+if spots.empty:
+    m_spot.metric("Spot price", "n/a")
+else:
+    last = float(spots["spot"].iloc[-1])
+    spot_delta, spot_help = None, f"As of {spots['downloaded_at'].iloc[-1]:%H:%M} ET."
+    if len(spots) > 1:
+        prev = float(spots["spot"].iloc[-2])
+        spot_delta = f"{last - prev:+.2f}" + (f" ({(last - prev) / prev:+.2%})" if prev else "")
+        spot_help += f" Previous {prev:.2f} at {spots['downloaded_at'].iloc[-2]:%H:%M} ET."
+    m_spot.metric("Spot price", f"{last:.2f}", delta=spot_delta, help=spot_help)
+
+iv_delta, iv_color, iv_help = None, "inverse", "No stored IV."
+if iv_info["time"] is not None:
+    iv_help = f"As of {iv_info['time']:%H:%M} ET."
+if iv_info["diff"] is not None:
+    flat = abs(iv_info["diff"]) < IV_MIN.get(scope, 0.15)
+    iv_delta = f"{iv_info['diff']:+.2f} pts" + (" (flat)" if flat else "")
+    iv_color = "off" if flat else "inverse"  # rising IV red, falling green
+    iv_help += f" Previous {iv_info['last']:.2f}%."
+m_iv.metric(f"IV ({'30-day' if scope == 'ALL' else scope_label})",
+            "n/a" if iv_info["current"] is None else f"{iv_info['current']:.2f}%",
+            delta=iv_delta, delta_color=iv_color, help=iv_help)
+
+pcr_delta, pcr_color, pcr_help = None, "inverse", "No put-call ratio yet."
+if pcr_info["x"] is not None:
+    pcr_help = f"As of {pcr_info['x']:%H:%M} ET."
+if pcr_info["diff"] is not None:
+    flat = abs(pcr_info["diff"]) < PCR_MIN
+    pcr_delta = f"{pcr_info['diff']:+.4f}" + (" (flat)" if flat else "")
+    pcr_color = "off" if flat else "inverse"
+    pcr_help += f" Previous {pcr_info['prev_y']:.4f} at {pcr_info['prev_x']:%H:%M} ET."
+m_pcr.metric("Put-call ratio", "n/a" if pcr_info["y"] is None else f"{pcr_info['y']:.4f}",
+             delta=pcr_delta, delta_color=pcr_color, help=pcr_help)
 
 fig = go.Figure()
 fig.add_trace(go.Scatter(x=df["downloaded_at"], y=df["spot"], name=f"{ticker} spot",
                          mode="lines+markers", line=dict(color="#2E86FF", width=2), yaxis="y1"))
 if show_pcr:
     fig.add_trace(go.Scatter(x=df["downloaded_at"], y=df["put_call_ratio"], name=f"Put-call ratio ({scope_label})",
-                             mode="lines+markers", line=dict(color="#F39C12", width=2), yaxis="y2",
+                             mode="lines+markers", line=dict(color="#F39C12", width=2, dash="dot"), yaxis="y2",
                              connectgaps=True, hovertemplate="%{y:.2f}"))
 
 if show_iv and has_iv:
     fig.add_trace(go.Scatter(x=df["downloaded_at"], y=df["atm_iv"], name=iv_name,
-                             mode="lines+markers", line=dict(color=IV_COLOR, width=2, dash="dot"),
+                             mode="lines+markers", line=dict(color=IV_COLOR, width=2),
                              yaxis="y3", connectgaps=True, hovertemplate="%{y:.1f}%"))
     # With the ratio axis also shown, make room on the right for a third axis.
     fig.update_layout(
         xaxis=dict(domain=[0, 0.92 if show_pcr else 1.0]),
-        yaxis3=dict(title=dict(text="Implied volatility (%)", font=dict(color=IV_COLOR)),
+        yaxis3=dict(title=dict(text=f"{iv_name} %", font=dict(color=IV_COLOR)),
+                    ticksuffix="%",
                     tickfont=dict(color=IV_COLOR), overlaying="y", side="right",
                     anchor="free", position=1.0, showgrid=False),
     )
@@ -271,30 +256,34 @@ if show_pcr and pcr_info["label"]:
         showarrow=True, arrowhead=0, arrowcolor=pcr_info["color"], ax=0, ay=-35,
     )
 
-# The bands compare price with the ratio, so they follow the ratio checkbox.
-for x0, x1, state in (sync_bands if show_pcr else []):
-    fig.add_vrect(x0=x0, x1=x1, fillcolor=_rgba(SYNC_STYLE[state][0], SYNC_ALPHA),
+# Bands compare price with IV, so they follow the IV checkbox.
+for x0, x1, key in (sync_bands if show_iv else []):
+    fig.add_vrect(x0=x0, x1=x1, fillcolor=_rgba(STYLE[key][0], STYLE[key][1]),
                   line_width=0, layer="below")
 
 fig.update_layout(
     template="plotly_dark",
     xaxis=dict(title="Market data time (Eastern time)",     tickformat="%H:%M",    hoverformat="%H:%M",),
     yaxis=dict(title=f"{ticker} spot price", side="left"),
-    yaxis2=dict(title=f"Put-call ratio ({scope_label})", side="right", tickformat=".2f", overlaying="y", showgrid=False),
+    yaxis2=dict(title=dict(text=f"Put-call ratio ({scope_label})", font=dict(color="#F39C12")),
+                tickfont=dict(color="#F39C12"), side="right", tickformat=".2f", overlaying="y", showgrid=False),
     legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
     height=560,
     margin=dict(t=60, b=40, l=60, r=60),
     hovermode="x unified",
 )
 st.plotly_chart(fig, width="stretch")
-if show_pcr:
+if show_iv:
     st.caption(
-        "Background bands: "
-        "🟩 price up + PCR down (in sync, bullish) · "
-        "🟥 price down + PCR up (in sync, bearish) · "
-        "⬜ price up + PCR up (out of sync, gray) · "
-        "🟪 price down + PCR down (out of sync). "
-        f"No band = move below noise threshold (price {SYNC_PRICE_THR_PCT}%, PCR {SYNC_PCR_THR})."
+        f"**Bands: colour = price and IV direction, shade = PCR confirmation. IV used: {iv_name}**  \n"
+        "🟩 Price up, IV down (bullish): dark if PCR is falling, else light  \n"
+        "🟥 Price down, IV up (bearish): dark if PCR is rising, else light  \n"
+        "🟧 Price up, IV up (rally with rising expected risk): dark if PCR is falling, else light  \n"
+        "🟪 Price down, IV down (fall with easing expected risk): dark if PCR is rising, else light  \n"
+        "Gray-green / gray-red: price up / down with IV flat or unavailable  \n"
+        f"No band = price moved less than {PRICE_PCT}%. "
+        f"IV is flat below {IV_MIN.get(scope, 0.15)} points, "
+        f"PCR below {PCR_MIN}."
     )
 
 # --------------------------------------------------------------------------
@@ -307,18 +296,19 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
 
     x = df_plot["downloaded_at"]
 
-    for x0, x1, state in (merge_sync_bands(sync_states(df_plot)) if show_pcr else []):
-        ax_price.axvspan(x0, x1, color=SYNC_STYLE[state][0], alpha=SYNC_ALPHA, linewidth=0, zorder=0)
+    for x0, x1, key in (bands(steps(df_plot, scope)) if show_iv else []):
+        ax_price.axvspan(x0, x1, color=STYLE[key][0], alpha=STYLE[key][1], linewidth=0, zorder=0)
 
     ax_price.plot(x, df_plot["spot"], color="#2E86FF", linewidth=2, marker="o", label=f"{ticker_label} spot")
     pcr = df_plot["put_call_ratio"]
     if show_pcr:
-        ax_vol.plot(x[pcr.notna()], pcr.dropna(), color="#F39C12", linewidth=2, marker="o",
+        ax_vol.plot(x[pcr.notna()], pcr.dropna(), color="#F39C12", linewidth=2, linestyle=":", marker="o",
                     label=f"Put-call ratio ({scope_text})")
 
     ax_price.set_xlabel("Market data time (Eastern time)")
     ax_price.set_ylabel(f"{ticker_label} spot price", color="#2E86FF")
-    ax_vol.set_ylabel(f"Put-call ratio ({scope_text})")
+    ax_vol.set_ylabel(f"Put-call ratio ({scope_text})", color="#F39C12")
+    ax_vol.tick_params(axis="y", colors="#F39C12")
     ax_vol.set_visible(show_pcr)
     ax_price.set_title(f"{ticker_label} ({scope_text}) -- history over time")
 
@@ -327,16 +317,13 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
         ax_iv = ax_price.twinx()
         ax_iv.spines["right"].set_position(("axes", 1.12 if show_pcr else 1.0))
         iv = df_plot["atm_iv"]
-        ax_iv.plot(x[iv.notna()], iv.dropna(), color=IV_COLOR, linewidth=2, linestyle=":",
-                   marker="o", label=iv_name)
-        ax_iv.set_ylabel("Implied volatility (%)", color=IV_COLOR)
+        ax_iv.plot(x[iv.notna()], iv.dropna(), color=IV_COLOR, linewidth=2, marker="o", label=iv_name)
+        ax_iv.set_ylabel(f"{iv_name} %", color=IV_COLOR)
         ax_iv.tick_params(axis="y", colors=IV_COLOR)
         iv_lines, iv_labels = ax_iv.get_legend_handles_labels()
 
     iv_meta = iv_change_info(df_plot)  # filled even when the IV line is hidden
     info = pcr_change_info(df_plot)
-    png_sync = sync_states(df_plot)
-    png_sync_state = png_sync[-1][2] if png_sync else None
     if show_pcr and info["label"]:
         ax_vol.annotate(
             info["label"], xy=(info["x"], info["y"]), xytext=(0, 20), textcoords="offset points",
@@ -360,7 +347,11 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
         "PCR_CURTIME" : "NA" if info["x"] is None else f"{info['x']}",
         "PCR_CURRENT" : "NA" if info["y"] is None else f"{info['y']}",
         "PCR_LAST" : "NA" if info["prev_y"] is None else f"{info['prev_y']}",
-        "PCR_SYNC": png_sync_state or "none",
+        "PCR_SYNC": (latest and latest["pcr_sync"]) or "none",
+        "IV_SOURCE": scope,
+        "IV_DIRECTION": "NA" if latest is None else {1: "Up", -1: "Down", 0: "Flat"}[latest["iv_dir"]],
+        "PRICE_IV_STATE": STYLE[latest["key"]][2] if latest and latest["key"] else "Neutral",
+        "PCR_CONFIRMS": "NA" if latest is None or not latest["key"] else ("Yes" if latest["confirms"] else "No"),
         "IV_STATE": iv_meta["state"],
         "IV_CURRENT": "NA" if iv_meta["current"] is None else f"{iv_meta['current']:.2f}",
         "IV_LAST": "NA" if iv_meta["last"] is None else f"{iv_meta['last']:.2f}",
@@ -407,8 +398,8 @@ with st.expander("Raw snapshot data"):
     st.dataframe(df, width="stretch")
 
 st.divider()
-st.subheader("Reference: put-call ratio vs implied volatility")
+st.subheader("Reference: price, implied volatility and put-call ratio")
 st.markdown(TENDENCIES_TABLE)
 st.caption(
-    "Typical tendencies, not rules."
+    "Typical tendencies, not rules. Volume doesn’t show whether options were bought or sold."
 )

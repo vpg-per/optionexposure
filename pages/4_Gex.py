@@ -39,7 +39,7 @@ from service.gex_calculator import (
     list_expirations,
     nearest_strikes,
 )
-from service.uiCommon import PRESETS, locate_preset, pick_symbol, save_snapshots
+from service.uiCommon import PRESETS, locate_preset, pick_symbol
 
 st.set_page_config(page_title="GEX", layout="wide")
 
@@ -155,14 +155,6 @@ if should_fetch:
         except Exception as e:  # noqa: BLE001
             st.session_state.chain = None
             st.session_state.chain_error = str(e)
-
-    # Persist this snapshot (spot, call/put volume, timestamp) to Neon.
-    # Only runs when a fetch actually happened -- not on every widget rerun.
-    if st.session_state.chain is not None:
-        try:
-            save_snapshots(st.session_state.chain, source="dashboard")
-        except Exception as db_err:  # noqa: BLE001
-            st.warning(f"Could not save snapshot to database: {db_err}")
 
 if st.session_state.chain_error:
     st.error(st.session_state.chain_error)

@@ -74,3 +74,21 @@ def bands(step_list: list[dict]) -> list[tuple]:
         else:
             merged.append((s["x0"], s["x1"], key))
     return [m for m in merged if m[2]]
+
+
+def iv_change_info(df_plot: pd.DataFrame) -> dict:
+    """Change in implied volatility (percentage points) between the last two
+    snapshots that have an IV. Used by the metric and the PNG metadata."""
+    valid = df_plot.dropna(subset=["atm_iv"])
+    info = {"state": "unavailable", "diff": None, "current": None, "last": None, "time": None}
+    if valid.empty:
+        return info
+    info["current"] = float(valid["atm_iv"].iloc[-1])
+    info["time"] = valid["downloaded_at"].iloc[-1]
+    if len(valid) < 2:
+        return info
+    info["last"] = float(valid["atm_iv"].iloc[-2])
+    diff = round(info["current"] - info["last"], 2)
+    info["diff"] = diff
+    info["state"] = "Up" if diff > 0 else "Down" if diff < 0 else "No change"
+    return info

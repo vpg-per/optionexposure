@@ -11,6 +11,10 @@ and plots:
     - Implied vol.    (pink solid line, second right y-axis), in percent
 
 X-axis = snapshot time (Eastern). Defaults to today's market date (Eastern).
+
+Debug (ET): tick "Debug (ET)" and pick an as-of time (15-minute steps) to see the
+page exactly as it looked at that time on the chosen market date (snapshots taken
+after that time are ignored). Saving a live snapshot is disabled while debugging.
 """
 
 import datetime as dt
@@ -23,6 +27,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from service.alaDataManager import EASTERN
 from service.gex_calculator import (
     VOLUME_SCOPES,
     fetch_chain,
@@ -33,7 +38,7 @@ from service.pcrAnalysis import (
     pcr_change_info,
 )
 from service.signals import (
-    IV_MIN, PCR_MIN, PRICE_PCT, STYLE, bands, steps,
+    IV_MIN, PCR_MIN, PRICE_PCT, STYLE, bands, iv_change_info, steps,
 )
 from service.uiCommon import PRESETS, pick_symbol, save_snapshots
 
@@ -54,24 +59,6 @@ def _rgba(hex_color: str, alpha: float) -> str:
     h = hex_color.lstrip("#")
     r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
     return f"rgba({r},{g},{b},{alpha})"
-
-
-def iv_change_info(df_plot: pd.DataFrame) -> dict:
-    """Change in implied volatility (percentage points) between the last two
-    snapshots that have an IV. Used by the metric and the PNG metadata."""
-    valid = df_plot.dropna(subset=["atm_iv"])
-    info = {"state": "unavailable", "diff": None, "current": None, "last": None, "time": None}
-    if valid.empty:
-        return info
-    info["current"] = float(valid["atm_iv"].iloc[-1])
-    info["time"] = valid["downloaded_at"].iloc[-1]
-    if len(valid) < 2:
-        return info
-    info["last"] = float(valid["atm_iv"].iloc[-2])
-    diff = round(info["current"] - info["last"], 2)
-    info["diff"] = diff
-    info["state"] = "Up" if diff > 0 else "Down" if diff < 0 else "No change"
-    return info
 
 
 # Reference table shown at the bottom of the page.
@@ -112,7 +99,8 @@ refresh_clicked = ctl_refresh.button("Refresh", type="primary", width="stretch")
 ticker, is_index = pick_symbol(preset_label)
 
 scope_labels = dict(VOLUME_SCOPES)
-scope = st.radio(
+ctl_scope, ctl_debug, ctl_time = st.columns([5, 1.3, 1.7], vertical_alignment="bottom")
+scope = ctl_scope.radio(
     "Expirations to count",
     options=[code for code, _ in VOLUME_SCOPES],
     format_func=lambda c: scope_labels[c],
@@ -120,6 +108,22 @@ scope = st.radio(
     horizontal=True,
 )
 scope_label = scope_labels[scope]
+
+debug_on = ctl_debug.checkbox(
+    "Debug (ET)", value=False,
+    help="Show the chart and metrics as they were at a chosen time on the market date.")
+asof_time = ctl_time.time_input(
+    "As-of time (ET)", step=900, key="vol_asof_time_15", disabled=not debug_on,
+    value=eastern_now.time().replace(minute=eastern_now.minute // 15 * 15, second=0, microsecond=0))
+
+until = None   # None = live (all snapshots for the day)
+if debug_on:
+    until = pd.Timestamp(dt.datetime.combine(view_date, asof_time)).tz_localize(
+        EASTERN, ambiguous=True, nonexistent="shift_forward")
+    if until.tz_localize(None) >= pd.Timestamp(eastern_now):
+        st.warning("As-of time is in the future; showing all snapshots instead.")
+        until = None
+stamp = asof_time if until is not None else eastern_now.time()
 
 # Which lines to draw next to the spot price. Both are ticked on page load.
 chk_pcr, chk_iv, _ = st.columns([1, 1, 3])
@@ -132,7 +136,7 @@ st.subheader(f"{ticker} ({scope_label}) -- History over time")
 # 1) Optionally pull + store a fresh live snapshot
 # --------------------------------------------------------------------------
 
-if fetch_live and refresh_clicked:
+if fetch_live and refresh_clicked and not debug_on:
     with st.spinner(f"Fetching latest chain for {ticker}..."):
         try:
             chain = fetch_chain(ticker=ticker, is_index=is_index, save_json=False)
@@ -144,20 +148,22 @@ if fetch_live and refresh_clicked:
 # 2) Read from the database
 # --------------------------------------------------------------------------
 try:
-    df = load_pcr_snapshots(ticker, view_date, scope)
+    df = load_pcr_snapshots(ticker, view_date, scope, until=until)
 except Exception as e:  # noqa: BLE001
     st.error(f"Could not read from database: {e}")
     st.stop()
 
 if df.empty:
     st.info(
-        f"No {scope_label} snapshots in the database for {ticker} on {view_date}. "
+        f"No {scope_label} snapshots in the database for {ticker} on {view_date}"
+        + (f" up to {asof_time:%H:%M} ET. " if until is not None else ". ") +
         "Tick **Save snapshot** and click **Refresh** to store one now (0DTE / 1DTE / This Friday "
         "history only exists from when this feature was added)."
     )
     st.stop()
 
-st.caption(f"{len(df)} {scope_label} snapshot(s) for {ticker} on {view_date} (read from Neon database).")
+st.caption(f"{len(df)} {scope_label} snapshot(s) for {ticker} on {view_date} (read from Neon database)."
+           + (f" Debug: last snapshot shown {df['downloaded_at'].max():%H:%M} ET (cutoff {asof_time:%H:%M})." if until is not None else ""))
 
 # IV is NaN for rows saved before it was stored (or if db.py does not return it).
 df["atm_iv"] = pd.to_numeric(df["atm_iv"], errors="coerce") if "atm_iv" in df else float("nan")
@@ -370,7 +376,7 @@ png_bytes = render_png_matplotlib(df, ticker, scope_label)
 st.download_button(
     label="📥 Download chart (PNG)",
     data=png_bytes,
-    file_name=f"{ticker}_{scope}_PCRHistory_{view_date.strftime('%Y%m%d')}_{eastern_now.strftime('%H%M')}.png",
+    file_name=f"{ticker}_{scope}_PCRHistory_{view_date.strftime('%Y%m%d')}_{stamp.strftime('%H%M')}.png",
     mime="image/png",
     width="stretch",
 )
@@ -385,7 +391,7 @@ recent_text = (
 st.download_button(
     label="Download last 5 rows",
     data=recent_text,
-    file_name=f"{ticker}_{scope}_last5_{view_date.strftime('%Y%m%d')}_{eastern_now.strftime('%H%M')}.txt",
+    file_name=f"{ticker}_{scope}_last5_{view_date.strftime('%Y%m%d')}_{stamp.strftime('%H%M')}.txt",
     mime="text/plain",
     width="stretch",
 )

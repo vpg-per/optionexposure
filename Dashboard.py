@@ -9,7 +9,7 @@ Calculation rules live in service/biasCalculator.py and service/structureAnalyze
 Structure is shown for every symbol and timeframe, whether or not 4h and 1h agree.
 
 Page order: MACD and SMC structure tables -> price levels (PDH/PDL, pre-market, opening range, ...)
--> 0DTE put-call ratio panel -> key option strikes.
+-> 0DTE signal panel -> key option strikes.
 
 Debug mode: tick "Debug: as-of time" to see the bias exactly as it would have
 looked at a past Eastern date/time (only bars closed by then are used).
@@ -26,8 +26,8 @@ import streamlit as st
 from service.alaDataManager import EASTERN, fetch_stock_data, resample_bars
 from service.levels import build_levels, levels_summary
 from service.optionLevels import RANK_MODES, TOP_N, load_level_table, top_strikes
-from service.pcrAnalysis import ZERO_DTE_SCOPE, load_pcr_snapshots, pcr_change_info, pcr_reversal_info
-from service.pcrView import render_change_metrics
+from service.pcrAnalysis import ZERO_DTE_SCOPE, load_pcr_snapshots
+from service.signals import IV_MIN, PCR_MIN, STYLE, iv_change_info, steps
 from service.biasCalculator import (
     MIN_BARS,
     compute_bias,
@@ -324,24 +324,30 @@ show_price_levels()
 
 
 # --------------------------------------------------------------------------
-# 0DTE put-call ratio + key strikes (SPY only; omitted when it isn't in the input field)
-# Logic: service/pcrAnalysis.py, service/optionLevels.py
+# 0DTE signal (price, IV, put-call ratio) + key strikes (SPY only; omitted when it isn't in the input field)
+# Logic: service/signals.py, service/optionLevels.py
 # --------------------------------------------------------------------------
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def load_pcr_panel(symbol: str, refresh_key: int, day_iso: str, until_iso: str | None) -> dict:
-    """Reversal info, change-vs-previous info and latest ratio for one symbol.
-    refresh_key only busts the cache."""
+def load_signal_panel(symbol: str, refresh_key: int, day_iso: str, until_iso: str | None) -> dict | None:
+    """Latest 0DTE signal and readings for one symbol, or None without snapshots.
+    Same rules as the Volume History chart. refresh_key only busts the cache."""
     df = load_pcr_snapshots(symbol, dt.date.fromisoformat(day_iso), ZERO_DTE_SCOPE,
                             until=pd.Timestamp(until_iso) if until_iso else None)
-    if df.empty:   # no snapshots stored yet: the analysis helpers need the columns to exist
-        df = pd.DataFrame(columns=["downloaded_at", "put_call_ratio"])
-    valid = df.dropna(subset=["put_call_ratio"])
-    return {"reversal": pcr_reversal_info(df),
-            "change": pcr_change_info(df),
-            "latest": float(valid["put_call_ratio"].iloc[-1]) if not valid.empty else None,
-            # stock price stored with the latest ratio snapshot (same moment as "Latest PCR")
-            "spot": float(valid["spot"].iloc[-1]) if "spot" in valid.columns and not valid.empty
-                    and pd.notna(valid["spot"].iloc[-1]) else None}
+    df = df.dropna(subset=["spot"]) if not df.empty else df
+    if df.empty:
+        return None
+    step_list = steps(df, ZERO_DTE_SCOPE)
+    latest = step_list[-1] if step_list else None
+    last = df.iloc[-1]
+    prev = df.iloc[-2] if len(df) > 1 else None
+    iv = iv_change_info(df)
+    return {"key": latest["key"] if latest else None,
+            "signal": "n/a" if latest is None else STYLE[latest["key"]][2] if latest["key"] else "Neutral",
+            "time": pd.Timestamp(last["downloaded_at"]).strftime("%H:%M"),
+            "iv": iv["current"], "iv_chg": iv["diff"],
+            "pcr": float(last["put_call_ratio"]) if pd.notna(last["put_call_ratio"]) else None,
+            "pcr_chg": float(last["put_call_ratio"] - prev["put_call_ratio"])
+                       if prev is not None else None}
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
@@ -350,30 +356,38 @@ def load_key_levels(symbol: str, refresh_key: int) -> dict:
     return load_level_table(symbol)
 
 
-def show_pcr_panel(symbol: str) -> None:
-    st.subheader(f"{symbol} 0DTE pcr: reversal & change")
-    pcr_day = (asof_et or pd.Timestamp(now_et)).date()
+def show_signal_panel(symbol: str) -> None:
+    st.subheader(f"{symbol} 0DTE signal: IV & PCR")
+    day = (asof_et or pd.Timestamp(now_et)).date()
     try:
-        p = load_pcr_panel(symbol, st.session_state.bias_refresh_key, pcr_day.isoformat(), asof_iso)
+        p = load_signal_panel(symbol, st.session_state.bias_refresh_key, day.isoformat(), asof_iso)
     except Exception as e:  # noqa: BLE001
-        st.warning(f"{symbol} PCR: {e}")
+        st.warning(f"{symbol} signal: {e}")
+        return
+    if p is None:
+        st.info(f"No 0DTE snapshots stored for {symbol} on {day}.")
         return
 
-    r = p["reversal"]
-    fresh = r["on_last"]   # reversal confirmed by the latest snapshot
-    pcr_df = pd.DataFrame([{"Symbol": symbol,
-                            "Reversal": r["state"] if fresh else "No change",
-                            "PCR at turn": r["value"] if fresh else None,
-                            "Turn time (ET)": pd.Timestamp(r["time"]).strftime("%H:%M") if fresh else "-",
-                            "Latest PCR": p["latest"],
-                            f"{symbol} price": p["spot"]}])
-    pcr_color = {"Up→Down": COLORS["Bullish"], "Down→Up": COLORS["Bearish"]}
-    st.dataframe(
-        pcr_df.style.map(lambda v: f"background-color: {pcr_color[v]}; color: white; font-weight: 600"
-                         if v in pcr_color else "", subset=["Reversal"])
-        .format({"PCR at turn": "{:.4f}", "Latest PCR": "{:.4f}", f"{symbol} price": "${:,.2f}"}, na_rep="-"),
-        use_container_width=True, hide_index=True)
-    render_change_metrics(p["change"])
+    def flat(value, limit):
+        if value is None or pd.isna(value):
+            return "-"
+        return f"{value:+.4f}" if abs(value) >= limit else f"{value:+.4f} (flat)"
+
+    row = pd.DataFrame([{
+        "Signal": p["signal"],
+        "Time (ET)": p["time"],
+        "IV": "-" if p["iv"] is None else f"{p['iv']:.2f}%",
+        "IV chg": "-" if p["iv_chg"] is None else
+                  f"{p['iv_chg']:+.2f}" + (" (flat)" if abs(p["iv_chg"]) < IV_MIN[ZERO_DTE_SCOPE] else ""),
+        "PCR": "-" if p["pcr"] is None else f"{p['pcr']:.4f}",
+        "PCR chg": flat(p["pcr_chg"], PCR_MIN),
+    }])
+    css = ""
+    if p["key"]:
+        colour, alpha, _ = STYLE[p["key"]]
+        r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+        css = f"background-color: rgba({r},{g},{b},{alpha + 0.15:.2f}); font-weight: 600"
+    st.dataframe(row.style.map(lambda _: css, subset=["Signal"]), width="stretch", hide_index=True)
 
 
 def show_key_strikes(symbol: str) -> None:
@@ -422,6 +436,6 @@ def show_key_strikes(symbol: str) -> None:
         
 
 if OPTIONS_SYMBOL in symbols:
-    show_pcr_panel(OPTIONS_SYMBOL)
+    show_signal_panel(OPTIONS_SYMBOL)
     if not debug_on:   # the option chain is always live, so it is hidden when viewing a past as-of time
         show_key_strikes(OPTIONS_SYMBOL)

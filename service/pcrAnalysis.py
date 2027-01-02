@@ -22,6 +22,21 @@ GREEN, RED = "#2ECC71", "#E74C3C"
 ZERO_DTE_SCOPE = VOLUME_SCOPES[1][0]
 
 
+# Schwab rows are preferred unless they stopped this long before the newest row.
+FEED_STALE = pd.Timedelta(minutes=30)
+
+
+def one_feed(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep a single provider, so readings from different providers are never compared."""
+    if df.empty or "feed" not in df:
+        return df
+    schwab = df[df["feed"] == "schwab"]
+    if not schwab.empty and df["downloaded_at"].max() - schwab["downloaded_at"].max() <= FEED_STALE:
+        return schwab.reset_index(drop=True)
+    latest = df.loc[df["downloaded_at"].idxmax(), "feed"]
+    return df[df["feed"] == latest].reset_index(drop=True)
+
+
 def load_pcr_snapshots(symbol: str, day: dt.date, scope: str,
                        until: pd.Timestamp | None = None) -> pd.DataFrame:
     """Snapshots for `symbol` on Eastern market date `day`.
@@ -37,7 +52,7 @@ def load_pcr_snapshots(symbol: str, day: dt.date, scope: str,
         if cutoff.tzinfo is not None:
             cutoff = cutoff.tz_localize(None)
         df = df[pd.to_datetime(df["downloaded_at"]) <= cutoff]
-    return df
+    return one_feed(df)
 
 
 def pcr_change_info(df_plot: pd.DataFrame) -> dict:

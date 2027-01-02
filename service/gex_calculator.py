@@ -285,6 +285,7 @@ class ChainData:
     put_volume: int = 0      # total put volume, all strikes/expirations
     quote_time: dt.datetime | None = None   # CBOE last_trade_time (Eastern, naive)
     iv30: float | None = None   # CBOE 30-day implied volatility, in percent
+    feed: str = "cboe"   # market-data provider: "cboe" or "schwab"
 
 
 def fetch_chain(

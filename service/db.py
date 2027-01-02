@@ -19,13 +19,15 @@ import datetime as dt
 import os
 from contextlib import closing
 from zoneinfo import ZoneInfo
-
+from pathlib import Path
 import pandas as pd
 import psycopg2
+from cryptography.fernet import Fernet
+from service.alaDataManager import _get_secret
 
 EASTERN = ZoneInfo("America/New_York")
-
 TABLE_NAME = "options_volume_history"
+SECRET_NAME = "schwab_tokens_db"
 
 _iv_column_ready = False  # set once the atm_iv column is known to exist
 
@@ -59,6 +61,7 @@ def _ensure_iv_column() -> None:
         return
     with closing(get_connection()) as conn, conn, conn.cursor() as cur:
         cur.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS atm_iv DOUBLE PRECISION")
+        cur.execute(f"ALTER TABLE {TABLE_NAME} ADD COLUMN IF NOT EXISTS feed TEXT DEFAULT 'cboe'")
     _iv_column_ready = True
 
 
@@ -71,6 +74,7 @@ def insert_snapshot(
     source: str = "dashboard",
     scope: str = "ALL",
     atm_iv: float | None = None,
+    feed: str = "cboe",
 ) -> bool:
     """
     Insert one snapshot row. `snapshot_at_utc` is a naive-UTC datetime (same
@@ -87,21 +91,23 @@ def insert_snapshot(
     sql = f"""
         INSERT INTO {TABLE_NAME}
             (symbol, scope, snapshot_at, trade_date, spot, call_volume, put_volume,
-             put_call_ratio, source, atm_iv)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             put_call_ratio, source, atm_iv, feed)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (symbol, scope, snapshot_at) DO UPDATE SET
             spot = EXCLUDED.spot,
             call_volume = EXCLUDED.call_volume,
             put_volume = EXCLUDED.put_volume,
             put_call_ratio = EXCLUDED.put_call_ratio,
             source = EXCLUDED.source,
-            atm_iv = COALESCE(EXCLUDED.atm_iv, {TABLE_NAME}.atm_iv)
+            atm_iv = CASE WHEN {TABLE_NAME}.feed = EXCLUDED.feed
+                          THEN COALESCE(EXCLUDED.atm_iv, {TABLE_NAME}.atm_iv) ELSE EXCLUDED.atm_iv END,
+            feed = EXCLUDED.feed
     """
     _ensure_iv_column()
     with closing(get_connection()) as conn, conn, conn.cursor() as cur:
         cur.execute(
             sql,
-            (symbol.upper(), scope, ts, trade_date, spot, int(call_volume), int(put_volume), pcr, source, atm_iv),
+            (symbol.upper(), scope, ts, trade_date, spot, int(call_volume), int(put_volume), pcr, source, atm_iv, feed),
         )
         return cur.rowcount == 1
 
@@ -114,7 +120,8 @@ def load_snapshots(symbol: str, trade_date: dt.date, scope: str = "ALL") -> pd.D
     Eastern datetime, sorted ascending.
     """
     sql = f"""
-        SELECT snapshot_at, spot, call_volume, put_volume, put_call_ratio, source, atm_iv
+        SELECT snapshot_at, spot, call_volume, put_volume, put_call_ratio, source, atm_iv,
+               COALESCE(feed, 'cboe') AS feed
         FROM {TABLE_NAME}
         WHERE symbol = %s AND scope = %s AND trade_date = %s
         ORDER BY snapshot_at
@@ -135,3 +142,20 @@ def load_snapshots(symbol: str, trade_date: dt.date, scope: str = "ALL") -> pd.D
     for c in ("spot", "put_call_ratio", "atm_iv"):
         df[c] = df[c].astype(float)
     return df.drop(columns=["snapshot_at"])
+
+def download_tokens(path, name=SECRET_NAME):
+    path = Path(path)
+    fernet = Fernet(_get_secret("TOKENS_ENC_KEY").strip())
+    with closing(get_connection()) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT encrypted_data FROM app_secrets WHERE secret_name = %s",
+            (name,),
+        )
+        row = cur.fetchone()
+    
+    if row is None:
+        raise RuntimeError(f"'{name}' not found in app_secrets; upload it first")
+
+    path.write_bytes(fernet.decrypt(bytes(row[0])))
+    
+

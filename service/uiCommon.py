@@ -22,6 +22,10 @@ from service.gex_calculator import (
 
 logger = logging.getLogger(__name__)
 
+# Quote times (ET) that are stored: the options sessions, from the 7:30 early
+# session to the 16:15 late close. Later stock quotes carry no new option data.
+SAVE_FROM, SAVE_UNTIL = dt.time(7, 30), dt.time(16, 15, 59)
+
 
 def _drop_connection_reset(record: logging.LogRecord) -> bool:
     """Hide the harmless Windows asyncio traceback (WinError 10054) logged when
@@ -96,17 +100,17 @@ def market_time_utc(chain) -> dt.datetime | None:
         logger.warning("%s: snapshot skipped, last_trade_time %s is ahead of download time %s ET",
                        chain.ticker, quote, fetched.strftime("%Y-%m-%d %H:%M:%S"))
         return None
-    if quote.date() != fetched.date():
+    if quote.date() != fetched.date() or not SAVE_FROM <= quote.time() <= SAVE_UNTIL:
         return None
     return quote.replace(tzinfo=EASTERN_TZ).astimezone(dt.timezone.utc).replace(tzinfo=None)
 
 
-def save_snapshots(chain, source: str) -> None:
+def save_snapshots(chain, source: str) -> bool:
     """One DB row per scope (All / 0DTE / 1DTE / This Friday) so history builds
     up for every view. Raises on DB errors; callers decide how to report them."""
     snapshot_at = market_time_utc(chain)
     if snapshot_at is None:
-        return
+        return False
     ivs = atm_iv_by_scope(chain)
     # IV is stored only once db.insert_snapshot accepts `atm_iv`.
     stores_iv = "atm_iv" in inspect.signature(insert_snapshot).parameters
@@ -120,5 +124,7 @@ def save_snapshots(chain, source: str) -> None:
             call_volume=c_vol,
             put_volume=p_vol,
             source=source,
+            feed=chain.feed,
             **extra,
         )
+    return True

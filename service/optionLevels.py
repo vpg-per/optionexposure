@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from service.gex_calculator import compute_gex, fetch_chain, list_expirations, utc_naive_to_eastern_naive
+from service.gex_calculator import compute_gex, list_expirations, utc_naive_to_eastern_naive
+from service.market_data import fetch_live_chain
 
 TOP_N = 3
 # Ranking options shown on the page. Combined = 50% volume + 50% |GEX|, each scaled to its max.
@@ -29,7 +30,7 @@ def zero_dte_expirations(chain) -> tuple[list, str]:
 
 def load_level_table(ticker: str, is_index: bool = False) -> dict:
     """Live chain -> strike-level table for the 0DTE expiration."""
-    chain = fetch_chain(ticker=ticker, is_index=is_index, save_json=False)
+    chain, fallback = fetch_live_chain(ticker, is_index)   # Schwab first, then CBOE
     exps, exp_label = zero_dte_expirations(chain)
     result = compute_gex(chain, exps, min_open_interest=0)
     return {
@@ -37,6 +38,9 @@ def load_level_table(ticker: str, is_index: bool = False) -> dict:
         "spot": float(result.spot),
         "as_of": chain.as_of,                       # naive UTC
         "exp_label": exp_label,
+        "feed": chain.feed,
+        "quote_time": chain.quote_time,
+        "fallback": fallback,
         "expirations": [e.strftime("%Y-%m-%d") for e in exps],
     }
 

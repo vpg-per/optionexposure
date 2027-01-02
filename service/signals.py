@@ -16,6 +16,8 @@ PCR_MIN = 0.01
 IV_MIN = {"0DTE": 0.30, "1DTE": 0.15, "FRI": 0.15, "ALL": 0.05}
 # 0DTE IV is erratic at the open and collapses at expiry: ignore those readings.
 ZERO_DTE_FROM, ZERO_DTE_UNTIL = "09:45", "16:00"
+# No price, PCR or IV signal from readings before this time (all scopes).
+SIGNALS_FROM = "09:45"
 
 # (price direction, IV direction, PCR confirms) -> (colour, opacity, label)
 STYLE = {
@@ -37,7 +39,8 @@ for _confirms in (True, False):
 def steps(df: pd.DataFrame, scope: str) -> list[dict]:
     """One dict per gap between snapshots. `key` is a STYLE key, or None when the
     price move is below its threshold."""
-    d = df.dropna(subset=["spot"]).reset_index(drop=True)
+    d = df.dropna(subset=["spot"])
+    d = d[d["downloaded_at"].dt.strftime("%H:%M") >= SIGNALS_FROM].reset_index(drop=True)
     iv = pd.to_numeric(d["atm_iv"], errors="coerce") if "atm_iv" in d else pd.Series(np.nan, index=d.index)
     if scope == "0DTE":
         hhmm = d["downloaded_at"].dt.strftime("%H:%M")

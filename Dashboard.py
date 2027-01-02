@@ -399,6 +399,10 @@ def show_key_strikes(symbol: str) -> None:
     except Exception as e:  # noqa: BLE001
         st.warning(f"{symbol} option levels: {e}")
         return
+    quoted = "" if lv["quote_time"] is None else f", quoted {lv['quote_time']:%b %d %H:%M} ET"
+    st.caption(f"Source: {lv['feed'].upper()}{quoted}")
+    if lv["fallback"]:
+        st.warning(f"Schwab unavailable, showing CBOE data: {lv['fallback']}")
 
     # Compact diverging bar chart: calls up (green), puts down (red), spot as a dashed vertical line.
     metric = "GEX ($mm)" if rank_by == "GEX" else "Volume"

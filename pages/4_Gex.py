@@ -10,7 +10,8 @@ then open the "Gex" page from the sidebar.
 Shows dealer gamma exposure by strike, with the gamma flip point, call wall,
 and put wall marked. Chart is horizontal: the underlying's price scale runs
 up the y-axis (like a price chart), gamma exposure runs along the x-axis.
-Data comes from CBOE's public delayed-quotes JSON feed -- works for both
+Data comes from Schwab market data, with CBOE's delayed-quotes feed as the
+backup when Schwab is unavailable (service/market_data.py) -- works for both
 cash indices (SPX, NDX, RUT, VIX, DJX, ...) and any equity/ETF with listed
 options (SPY, QQQ, AAPL, ...).
 
@@ -34,11 +35,11 @@ import streamlit.components.v1 as components
 from service.gex_calculator import (
     compute_gex,
     default_expiration_selection,
-    fetch_chain,
     label_expirations,
     list_expirations,
     nearest_strikes,
 )
+from service.market_data import fetch_live_chain
 from service.uiCommon import PRESETS, locate_preset, pick_symbol
 
 st.set_page_config(page_title="GEX", layout="wide")
@@ -147,9 +148,7 @@ should_fetch = load or (st.session_state.chain is None and st.session_state.chai
 if should_fetch:
     with st.spinner(f"Fetching option chain for {ticker}..."):
         try:
-            st.session_state.chain = fetch_chain(
-                ticker=ticker, is_index=is_index, save_json=False
-            )
+            st.session_state.chain, st.session_state.chain_fallback = fetch_live_chain(ticker, is_index)
             st.session_state.chain_error = None
             st.session_state.selected_expirations = None
         except Exception as e:  # noqa: BLE001
@@ -163,6 +162,8 @@ chain = st.session_state.chain
 if chain is None:
     st.info("Choose a symbol above and click **Load / refresh chain**.")
     st.stop()
+if st.session_state.get("chain_fallback"):
+    st.warning(f"Schwab unavailable, showing CBOE data: {st.session_state.chain_fallback}")
 
 # --------------------------------------------------------------------------
 # Expiration picker: 0DTE / 1DTE / this Friday / everything else
@@ -426,7 +427,9 @@ st.download_button(
 # --------------------------------------------------------------------------
 exp_str = ", ".join(_fmt(e) for e in sorted(selected))
 as_of_local = _format_local_time(result.as_of, browser_tz)
-footer = f"As of {as_of_local} · Expirations included: {exp_str}"
+quoted = "unknown" if chain.quote_time is None else f"{chain.quote_time:%b %d %H:%M} ET"
+footer = (f"Source: {chain.feed.upper()} · Quoted {quoted} · Fetched {as_of_local} · "
+          f"Expirations included: {exp_str}")
 st.caption(footer)
 
 if result.warnings:

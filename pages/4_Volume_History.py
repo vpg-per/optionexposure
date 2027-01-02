@@ -30,7 +30,6 @@ import streamlit as st
 from service.alaDataManager import EASTERN
 from service.gex_calculator import (
     VOLUME_SCOPES,
-    fetch_chain,
     utc_naive_to_eastern_naive,
 )
 from service.pcrAnalysis import (
@@ -40,6 +39,7 @@ from service.pcrAnalysis import (
 from service.signals import (
     IV_MIN, PCR_MIN, PRICE_PCT, STYLE, bands, iv_change_info, steps,
 )
+from service.market_data import fetch_live_chain
 from service.uiCommon import PRESETS, pick_symbol, save_snapshots
 
 st.set_page_config(page_title="Volume", layout="wide")
@@ -136,11 +136,48 @@ st.subheader(f"{ticker} ({scope_label}) -- History over time")
 # 1) Optionally pull + store a fresh live snapshot
 # --------------------------------------------------------------------------
 
-if fetch_live and refresh_clicked and not debug_on:
+def show_last_session(chain) -> None:
+    """Figures from a chain that was not stored (market not open yet, or closed)."""
+    exp = chain.raw["expiry"].dt.date
+    upcoming = sorted(d for d in exp.unique() if d >= today_eastern)
+    fridays = [d for d in upcoming if d.weekday() == 4]
+    if scope == "ALL":
+        sub, label = chain.raw, "all expiries"
+    else:
+        pick = (fridays if scope == "FRI" else upcoming[1:] if scope == "1DTE" else upcoming)
+        if not pick:
+            return
+        sub, label = chain.raw[exp == pick[0]], f"expiry {pick[0]:%b %d}"
+    calls = sub.loc[sub["type"] == "call", "volume"].sum()
+    puts = sub.loc[sub["type"] == "put", "volume"].sum()
+    quoted = sub[sub["iv"] > 0]
+    dist = (quoted["strike"] - chain.spot).abs()
+    iv = chain.iv30 if scope == "ALL" else (
+        None if quoted.empty else quoted.loc[dist == dist.min(), "iv"].mean() * 100)
+    as_of = "time unknown" if chain.quote_time is None else f"{chain.quote_time:%b %d %H:%M} ET"
+    st.markdown(f"**Last session preview** ({label}, {chain.feed.upper()}, quote {as_of}). Not saved.")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Spot price", f"{chain.spot:.2f}")
+    c2.metric("Put-call ratio", f"{puts / calls:.4f}" if calls else "n/a")
+    c3.metric("IV", f"{iv:.2f}%" if iv else "n/a")
+    c4.metric("Net GEX ($mm)", f"{sub['gex_mm'].sum():,.0f}")
+
+
+if refresh_clicked and not debug_on:
     with st.spinner(f"Fetching latest chain for {ticker}..."):
         try:
-            chain = fetch_chain(ticker=ticker, is_index=is_index, save_json=False)
-            save_snapshots(chain, source="volume_history")
+            chain, fallback = fetch_live_chain(ticker, is_index)
+            if fallback:
+                st.warning(f"Schwab unavailable, used CBOE: {fallback}")
+            for note in chain.warnings:
+                st.caption(note)
+            saved = fetch_live and save_snapshots(chain, source="volume_history")
+            quote = chain.quote_time
+            current = quote is not None and quote.date() == today_eastern and quote.hour * 60 + quote.minute >= 450
+            if fetch_live and not saved:
+                st.info("Not saved: the quote is not from today's session (7:30 to 16:15 ET) or has no usable time.")
+            if not current:
+                show_last_session(chain)
         except Exception as e:  # noqa: BLE001
             st.error(f"Could not fetch/store live data: {e}")
 
@@ -162,7 +199,8 @@ if df.empty:
     )
     st.stop()
 
-st.caption(f"{len(df)} {scope_label} snapshot(s) for {ticker} on {view_date} (read from Neon database)."
+feed_name = str(df["feed"].iloc[0]).upper() if "feed" in df else "CBOE"
+st.caption(f"{len(df)} {scope_label} {feed_name} snapshot(s) for {ticker} on {view_date} (read from Neon database)."
            + (f" Debug: last snapshot shown {df['downloaded_at'].max():%H:%M} ET (cutoff {asof_time:%H:%M})." if until is not None else ""))
 
 # IV is NaN for rows saved before it was stored (or if db.py does not return it).
@@ -356,6 +394,7 @@ def render_png_matplotlib(df_plot: pd.DataFrame, ticker_label: str, scope_text: 
         "PCR_LAST" : "NA" if info["prev_y"] is None else f"{info['prev_y']}",
         "PCR_SYNC": (latest and latest["pcr_sync"]) or "none",
         "IV_SOURCE": scope,
+        "FEED": feed_name,
         "IV_DIRECTION": "NA" if latest is None else {1: "Up", -1: "Down", 0: "Flat"}[latest["iv_dir"]],
         "PRICE_IV_STATE": STYLE[latest["key"]][2] if latest and latest["key"] else "Neutral",
         "PCR_CONFIRMS": "NA" if latest is None or not latest["key"] else ("Yes" if latest["confirms"] else "No"),
